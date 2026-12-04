@@ -27,3 +27,11 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    ignore:
+      # A PostgreSQL major is not a drop-in image bump: a data volume
+      # initialised by the old major makes the new major's image refuse to
+      # start, and the workflows here pin the major production runs (#110
+      # moved this file to 19 while CI stayed on 18). Minor/patch updates
+      # still flow; a major move is a deliberate, coordinated change.
+      - dependency-name: "postgres"
+        update-types: ["version-update:semver-major"]

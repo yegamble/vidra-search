@@ -19,7 +19,14 @@
 
 services:
   postgres:
-    image: postgres:19-alpine
+    # The MAJOR is pinned on purpose, to the one production runs (the platform's
+    # compose pins postgres:18-alpine, and every workflow here tests against
+    # 18). A data directory is initialised by one PostgreSQL major and a newer
+    # major's image refuses to start on it, so an automated bump breaks every
+    # existing dev volume and leaves this stack on a major CI never exercises.
+    # Moving majors is a deliberate change made together with the workflows and
+    # the platform, never an image bump.
+    image: postgres:18-alpine
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-vidra_search}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-vidra_search}
