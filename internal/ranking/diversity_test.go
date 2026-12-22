@@ -1,7 +1,10 @@
 package ranking
 
 import (
+	"fmt"
 	"math"
+	"slices"
+	"sort"
 	"testing"
 )
 
@@ -136,4 +139,115 @@ func itoa(i int) string {
 		i /= 10
 	}
 	return string(b[pos:])
+}
+
+// mmrReference is MMR as first written: every round recomputes each remaining
+// candidate's similarity against every doc already selected. It is kept only as
+// the oracle for TestMMRMatchesReference.
+func mmrReference(docs []MMRDoc, lambda float64, k int) []string {
+	n := len(docs)
+	if n == 0 || k <= 0 {
+		return nil
+	}
+	if k > n {
+		k = n
+	}
+	cand := make([]MMRDoc, n)
+	copy(cand, docs)
+	sort.SliceStable(cand, func(i, j int) bool {
+		if cand[i].Relevance != cand[j].Relevance {
+			return cand[i].Relevance > cand[j].Relevance
+		}
+		return cand[i].VideoID < cand[j].VideoID
+	})
+	selected := make([]MMRDoc, 0, k)
+	used := make([]bool, n)
+	out := make([]string, 0, k)
+	for len(out) < k {
+		bestIdx := -1
+		var bestScore float64
+		for i := range cand {
+			if used[i] {
+				continue
+			}
+			var maxSim float64
+			for _, s := range selected {
+				if sim := jaccard(cand[i].Tokens, s.Tokens); sim > maxSim {
+					maxSim = sim
+				}
+			}
+			mmr := lambda*cand[i].Relevance - (1-lambda)*maxSim
+			if bestIdx == -1 || mmr > bestScore {
+				bestScore = mmr
+				bestIdx = i
+			}
+		}
+		if bestIdx == -1 {
+			break
+		}
+		used[bestIdx] = true
+		selected = append(selected, cand[bestIdx])
+		out = append(out, cand[bestIdx].VideoID)
+	}
+	return out
+}
+
+// mmrCorpus builds n candidates with overlapping tag sets, duplicate relevances
+// (so the tie-break is exercised) and some tag-less docs, from a fixed seed.
+func mmrCorpus(n int, seed uint64) []MMRDoc {
+	next := func() uint64 { // xorshift64: deterministic, no global rand
+		seed ^= seed << 13
+		seed ^= seed >> 7
+		seed ^= seed << 17
+		return seed
+	}
+	docs := make([]MMRDoc, n)
+	for i := range docs {
+		toks := map[string]struct{}{}
+		for j := uint64(0); j < next()%9; j++ { // 0..8 tokens from a 40-word vocabulary
+			toks[fmt.Sprintf("t%d", next()%40)] = struct{}{}
+		}
+		docs[i] = MMRDoc{
+			VideoID:   fmt.Sprintf("v%04d", i),
+			Relevance: float64(next()%50) / 50, // coarse: many exact ties
+			Tokens:    toks,
+		}
+	}
+	return docs
+}
+
+// The incremental MMR must pick exactly what the original picked, in the same
+// order, for every λ and k — it is a cost change, not a ranking change.
+func TestMMRMatchesReference(t *testing.T) {
+	for _, n := range []int{1, 2, 7, 50, 137} {
+		for seed := uint64(1); seed <= 4; seed++ {
+			docs := mmrCorpus(n, seed*0x9E3779B97F4A7C15)
+			for _, lambda := range []float64{0, 0.3, 0.7, 1} {
+				for _, k := range []int{1, n / 2, n, n + 5} {
+					got, want := MMR(docs, lambda, k), mmrReference(docs, lambda, k)
+					if !slices.Equal(got, want) {
+						t.Fatalf("n=%d seed=%d λ=%v k=%d:\n got %v\nwant %v", n, seed, lambda, k, got, want)
+					}
+				}
+			}
+		}
+	}
+}
+
+func BenchmarkMMR(b *testing.B) {
+	for _, n := range []int{50, 200, 350} {
+		docs := mmrCorpus(n, 0x9E3779B97F4A7C15)
+		b.Run(fmt.Sprintf("n=%d", n), func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				MMR(docs, 0.7, n)
+			}
+		})
+		b.Run(fmt.Sprintf("reference/n=%d", n), func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				mmrReference(docs, 0.7, n)
+			}
+		})
+	}
 }
