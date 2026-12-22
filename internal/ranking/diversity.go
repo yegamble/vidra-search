@@ -62,7 +62,14 @@ func MMR(docs []MMRDoc, lambda float64, k int) []string {
 		return cand[i].VideoID < cand[j].VideoID
 	})
 
-	selected := make([]MMRDoc, 0, k)
+	// maxSim[i] is candidate i's highest similarity to anything picked so far.
+	// It only ever changes when a new doc is picked, so it is raised against
+	// that one doc after each pick instead of being recomputed against every
+	// selected doc for every candidate on every round. Same maxima, same
+	// picks; the cost drops from O(n·k²) set intersections to O(n·k) — with
+	// k = n (the recommenders re-rank every candidate) 350 candidates took
+	// 2.5 s the old way.
+	maxSim := make([]float64, n)
 	used := make([]bool, n)
 	out := make([]string, 0, k)
 
@@ -73,13 +80,7 @@ func MMR(docs []MMRDoc, lambda float64, k int) []string {
 			if used[i] {
 				continue
 			}
-			var maxSim float64
-			for _, s := range selected {
-				if sim := jaccard(cand[i].Tokens, s.Tokens); sim > maxSim {
-					maxSim = sim
-				}
-			}
-			mmr := lambda*cand[i].Relevance - (1-lambda)*maxSim
+			mmr := lambda*cand[i].Relevance - (1-lambda)*maxSim[i]
 			// cand is pre-sorted by (relevance desc, id asc); a strict > keeps the
 			// first (highest-relevance, lowest-id) candidate on ties → deterministic.
 			if bestIdx == -1 || mmr > bestScore {
@@ -91,8 +92,18 @@ func MMR(docs []MMRDoc, lambda float64, k int) []string {
 			break
 		}
 		used[bestIdx] = true
-		selected = append(selected, cand[bestIdx])
 		out = append(out, cand[bestIdx].VideoID)
+		if len(out) == k {
+			break // nothing left to choose, so nothing left to compare
+		}
+		for i := range cand {
+			if used[i] {
+				continue
+			}
+			if sim := jaccard(cand[i].Tokens, cand[bestIdx].Tokens); sim > maxSim[i] {
+				maxSim[i] = sim
+			}
+		}
 	}
 	return out
 }
