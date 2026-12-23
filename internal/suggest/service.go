@@ -215,7 +215,7 @@ func (s *Service) candidates(ctx context.Context, normalized string, req Request
 	var cands []ranking.Candidate
 
 	titles, err := s.q.SuggestTitlePrefix(ctx, sqlcgen.SuggestTitlePrefixParams{
-		HideSensitive: req.HideSensitive, Prefix: like, Lim: streamLimit,
+		HideSensitive: req.HideSensitive, Prefix: normalized, Lim: streamLimit,
 	})
 	if err != nil {
 		return nil, err
