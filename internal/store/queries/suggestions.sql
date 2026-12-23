@@ -1,17 +1,53 @@
 -- name: SuggestTitlePrefix :many
 -- Doc-derived completions: distinct eligible titles whose lowercase form starts
 -- with the (already normalized) prefix. Uses the lower(title) text_pattern_ops
--- index. @prefix must be the normalized prefix with a trailing '%'.
+-- index. @prefix is the normalized prefix itself, not a LIKE pattern.
 -- video_id is the representative (highest-views) eligible doc backing each title:
 -- the index carries only a STATIC eligibility flag, so the gateway (vidra-core)
 -- re-checks this id against the authoritative video row before the title is shown
 -- (H1) — a stale/corrupted eligible flag must not leak a private title.
-SELECT DISTINCT ON (lower(d.title)) d.title, d.views, d.video_id
-FROM search.documents d
-WHERE d.eligible
-  AND (NOT @hide_sensitive::bool OR NOT d.is_sensitive)
-  AND lower(d.title) LIKE @prefix::text
-ORDER BY lower(d.title), d.views DESC
+--
+-- Walks the index one distinct title at a time and stops at @lim, instead of
+-- reading and sorting every title under the prefix (60,000 for "sun" at 2M
+-- documents). The bounds are the pattern operators, so titles come in byte
+-- order whatever the database collation is. chr(1114111) is the last code
+-- point: it closes the range, or the last step would walk to the index's end.
+WITH RECURSIVE titles AS (
+    (SELECT lower(d.title) AS folded, 1 AS n
+     FROM search.documents d
+     WHERE d.eligible
+       AND (NOT @hide_sensitive::bool OR NOT d.is_sensitive)
+       AND lower(d.title) ~>=~ @prefix::text
+       AND lower(d.title) ~<~ (@prefix::text || chr(1114111))
+     ORDER BY lower(d.title) USING ~<~
+     LIMIT 1)
+    UNION ALL
+    SELECT step.folded, titles.n + 1
+    FROM titles
+    CROSS JOIN LATERAL (
+        SELECT lower(d.title) AS folded
+        FROM search.documents d
+        WHERE d.eligible
+          AND (NOT @hide_sensitive::bool OR NOT d.is_sensitive)
+          AND lower(d.title) ~>~ titles.folded
+          AND lower(d.title) ~<~ (@prefix::text || chr(1114111))
+        ORDER BY lower(d.title) USING ~<~
+        LIMIT 1
+    ) step
+    WHERE titles.n < @lim::int
+)
+SELECT witness.title, witness.views, witness.video_id
+FROM titles
+CROSS JOIN LATERAL (
+    SELECT d.title, d.views, d.video_id
+    FROM search.documents d
+    WHERE d.eligible
+      AND (NOT @hide_sensitive::bool OR NOT d.is_sensitive)
+      AND lower(d.title) = titles.folded
+    ORDER BY d.views DESC, d.video_id
+    LIMIT 1
+) witness
+ORDER BY titles.n
 LIMIT @lim::int;
 
 -- name: SuggestChannelPrefix :many
