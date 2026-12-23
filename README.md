@@ -191,7 +191,7 @@ the next `docker compose up` re-migrates from scratch.
 
 | Env | Default | Notes |
 |-----|---------|-------|
-| `DATABASE_URL` | dev DSN (`:5433`) | PostgreSQL DSN. Required in production. |
+| `DATABASE_URL` | dev DSN (`:5433`) | PostgreSQL DSN. Required in production. Sessions use `work_mem=16MB` and `parallel_tuple_cost=0` unless the DSN sets them (`&work_mem=64MB`). |
 | `REDIS_URL` | `redis://localhost:6380/0` | Redis URL. Required in production. |
 | `INTERNAL_SECRET` | dev value (bare `make run` only) | HMAC secret; the compose stack requires an explicit value (`openssl rand -hex 32`). **Production: ≥32 bytes; the dev default is rejected.** |
 | `HTTP_PORT` | `8080` | Listen port (compose maps host `8081`). |

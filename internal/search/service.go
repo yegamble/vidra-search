@@ -1,9 +1,8 @@
 // Package search implements simple- and advanced-mode search (§1.7) for
 // GET /internal/v1/search. It returns ranked video IDs only — vidra-core
 // hydrates them and applies per-viewer visibility. Simple mode scores + filters
-// in SQL (store.SearchSimple), plus a second round-trip for the exact hit count
-// (store.SearchSimpleCount) unless the caller skips it. Advanced mode does a
-// two-stage funnel: SQL stage-1 recall (store.SearchAdvancedRecall, capped at a
+// in SQL (store.SearchSimple), which returns the exact hit count with the page.
+// Advanced mode does a two-stage funnel: SQL stage-1 recall (store.SearchAdvancedRecall, capped at a
 // window that widens with the requested page) then a Go stage-2 rerank
 // (internal/ranking) over text / engagement / personalization features, with the
 // ranker chosen by experiment assignment (heuristic or learned model). See the
@@ -46,7 +45,6 @@ const (
 // Querier is the store surface search reads.
 type Querier interface {
 	SearchSimple(ctx context.Context, arg sqlcgen.SearchSimpleParams) ([]sqlcgen.SearchSimpleRow, error)
-	SearchSimpleCount(ctx context.Context, arg sqlcgen.SearchSimpleCountParams) (int64, error)
 	SearchAdvancedRecall(ctx context.Context, arg sqlcgen.SearchAdvancedRecallParams) ([]sqlcgen.SearchAdvancedRecallRow, error)
 	NeighborAffinity(ctx context.Context, arg sqlcgen.NeighborAffinityParams) ([]sqlcgen.NeighborAffinityRow, error)
 	UserChannelAffinity(ctx context.Context, userID uuid.UUID) ([]sqlcgen.UserChannelAffinityRow, error)
@@ -85,10 +83,8 @@ type Request struct {
 	UserID        string
 	SessionID     string
 	Personalized  bool
-	// SkipCount drops the simple-mode COUNT(*) round-trip for callers that do not
-	// need a total (Response.Total is then nil). It is a no-op in advanced mode,
-	// whose total is a by-product of the recall it already runs. The default —
-	// false — computes the count, because the point of the field is that the UI
+	// SkipCount leaves Response.Total nil for callers that do not need a total.
+	// It is a no-op in advanced mode. The default — false — reports the count, because the point of the field is that the UI
 	// gets a total.
 	SkipCount bool
 }
@@ -109,8 +105,8 @@ type Hit struct {
 //     (eligibility, hide_sensitive, tag, category, language, license), ignoring
 //     limit/offset. It is nil only when the caller asked to skip the count; nil
 //     means "not computed", never "zero".
-//   - In SIMPLE mode Total is EXACT. It is a COUNT(*) over the very same FROM +
-//     WHERE the page query pages over, so `offset + len(IDs) == *Total` is a
+//   - In SIMPLE mode Total is EXACT. It is counted by the statement that
+//     ranks the page, over the same rows, so `offset + len(IDs) == *Total` is a
 //     reliable end-of-results test.
 //   - In ADVANCED mode Total is the size of the stage-1 recall set the Go
 //     reranker actually saw — the number of ranked results this service can
@@ -186,7 +182,7 @@ func (s *Service) searchSimple(ctx context.Context, req Request, normalized stri
 	offset := paging.Offset(req.Offset)
 	// Ask for one row past the page. Its presence — not an inference from the
 	// count — is what makes HasMore exact.
-	rows, err := s.q.SearchSimple(ctx, sqlcgen.SearchSimpleParams{
+	params := sqlcgen.SearchSimpleParams{
 		Query:         normalized,
 		HideSensitive: req.HideSensitive,
 		Tag:           pgconv.OptStr(req.Tag),
@@ -195,9 +191,26 @@ func (s *Service) searchSimple(ctx context.Context, req Request, normalized stri
 		License:       pgconv.OptStr(req.License),
 		Off:           int32(offset),
 		Lim:           int32(limit + 1),
-	})
+	}
+	rows, err := s.q.SearchSimple(ctx, params)
 	if err != nil {
 		return Response{}, err
+	}
+	if !req.SkipCount {
+		// Every row carries the exact total. A page past the last hit has no row
+		// to carry it, so ask the first page for it.
+		counted := rows
+		if len(rows) == 0 && offset > 0 {
+			params.Off, params.Lim = 0, 1
+			if counted, err = s.q.SearchSimple(ctx, params); err != nil {
+				return Response{}, err
+			}
+		}
+		total := 0
+		if len(counted) > 0 {
+			total = int(counted[0].Total)
+		}
+		resp.Total = intPtr(total)
 	}
 	if len(rows) > limit {
 		resp.HasMore = true
@@ -208,23 +221,6 @@ func (s *Service) searchSimple(ctx context.Context, req Request, normalized stri
 		hits = append(hits, Hit{VideoID: r.VideoID.String(), Score: r.Score})
 	}
 	resp.IDs = hits
-
-	if !req.SkipCount {
-		// SearchSimpleCount shares SearchSimple's FROM + WHERE verbatim, so this
-		// total is exact for the page query above — never a lower bound.
-		total, err := s.q.SearchSimpleCount(ctx, sqlcgen.SearchSimpleCountParams{
-			Query:         normalized,
-			HideSensitive: req.HideSensitive,
-			Tag:           pgconv.OptStr(req.Tag),
-			Category:      pgconv.OptStr(req.Category),
-			Language:      pgconv.OptStr(req.Language),
-			License:       pgconv.OptStr(req.License),
-		})
-		if err != nil {
-			return Response{}, err
-		}
-		resp.Total = intPtr(int(total))
-	}
 	return resp, nil
 }
 

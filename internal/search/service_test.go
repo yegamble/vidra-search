@@ -35,27 +35,21 @@ type fakeQuerier struct {
 	corpus int // documents that match the query + filters
 
 	simpleCalls []sqlcgen.SearchSimpleParams
-	countCalls  []sqlcgen.SearchSimpleCountParams
 	recallCalls []sqlcgen.SearchAdvancedRecallParams
 
-	countErr error
+	simpleErr error
 }
 
 func (f *fakeQuerier) SearchSimple(_ context.Context, arg sqlcgen.SearchSimpleParams) ([]sqlcgen.SearchSimpleRow, error) {
 	f.simpleCalls = append(f.simpleCalls, arg)
+	if f.simpleErr != nil {
+		return nil, f.simpleErr
+	}
 	rows := []sqlcgen.SearchSimpleRow{}
 	for i := int(arg.Off); i < f.corpus && len(rows) < int(arg.Lim); i++ {
-		rows = append(rows, sqlcgen.SearchSimpleRow{VideoID: testID(i), Score: float64(f.corpus - i)})
+		rows = append(rows, sqlcgen.SearchSimpleRow{VideoID: testID(i), Score: float64(f.corpus - i), Total: int64(f.corpus)})
 	}
 	return rows, nil
-}
-
-func (f *fakeQuerier) SearchSimpleCount(_ context.Context, arg sqlcgen.SearchSimpleCountParams) (int64, error) {
-	f.countCalls = append(f.countCalls, arg)
-	if f.countErr != nil {
-		return 0, f.countErr
-	}
-	return int64(f.corpus), nil
 }
 
 func (f *fakeQuerier) SearchAdvancedRecall(_ context.Context, arg sqlcgen.SearchAdvancedRecallParams) ([]sqlcgen.SearchAdvancedRecallRow, error) {
@@ -133,71 +127,43 @@ func TestSimpleTotalIsExact(t *testing.T) {
 	}
 }
 
-// TestSimpleCountSharesPageQueryPredicates is the drift guard at the call site:
-// under EVERY filter combination, the params handed to the count query must be
-// the same values handed to the page query. (That the two SQL bodies then apply
-// them identically is asserted by TestSearchCountSharesSimpleWhereClause in
-// internal/store.)
-func TestSimpleCountSharesPageQueryPredicates(t *testing.T) {
-	reqs := []struct {
-		name string
-		req  Request
-	}{
-		{"no filters", Request{Query: "golang"}},
-		{"hide_sensitive", Request{Query: "golang", HideSensitive: true}},
-		{"tag", Request{Query: "golang", Tag: "go"}},
-		{"category", Request{Query: "golang", Category: "tech"}},
-		{"language", Request{Query: "golang", Language: "es"}},
-		{"license", Request{Query: "golang", License: "7"}},
-		{"every filter at once", Request{
-			Query: "golang", HideSensitive: true, Tag: "go", Category: "tech", Language: "es",
-			License: "7", Limit: 5, Offset: 40,
-		}},
+// TestSimpleTotalSurvivesAPagePastTheEnd proves a page with no rows, and so no
+// row to carry the total, still reports it — for the same query and filters.
+func TestSimpleTotalSurvivesAPagePastTheEnd(t *testing.T) {
+	f := &fakeQuerier{corpus: 40}
+	resp := mustSearch(t, newTestService(f), Request{
+		Query: "golang", HideSensitive: true, Tag: "go", Category: "tech", Language: "es",
+		License: "7", Limit: 5, Offset: 400,
+	})
+	if resp.Total == nil || *resp.Total != 40 {
+		t.Errorf("total = %s, want 40", totalOf(resp))
 	}
-	for _, tc := range reqs {
-		t.Run(tc.name, func(t *testing.T) {
-			f := &fakeQuerier{corpus: 200}
-			if _, err := newTestService(f).Search(context.Background(), tc.req); err != nil {
-				t.Fatalf("search: %v", err)
-			}
-			if len(f.simpleCalls) != 1 || len(f.countCalls) != 1 {
-				t.Fatalf("want exactly one page call and one count call, got %d/%d", len(f.simpleCalls), len(f.countCalls))
-			}
-			page, count := f.simpleCalls[0], f.countCalls[0]
-			if page.Query != count.Query {
-				t.Errorf("query: page %q vs count %q", page.Query, count.Query)
-			}
-			if page.HideSensitive != count.HideSensitive {
-				t.Errorf("hide_sensitive: page %v vs count %v", page.HideSensitive, count.HideSensitive)
-			}
-			if !sameOpt(page.Tag, count.Tag) {
-				t.Errorf("tag: page %v vs count %v", optStrVal(page.Tag), optStrVal(count.Tag))
-			}
-			if !sameOpt(page.Category, count.Category) {
-				t.Errorf("category: page %v vs count %v", optStrVal(page.Category), optStrVal(count.Category))
-			}
-			if !sameOpt(page.Language, count.Language) {
-				t.Errorf("language: page %v vs count %v", optStrVal(page.Language), optStrVal(count.Language))
-			}
-			if !sameOpt(page.License, count.License) {
-				t.Errorf("license: page %v vs count %v", optStrVal(page.License), optStrVal(count.License))
-			}
-		})
+	if len(resp.IDs) != 0 || resp.HasMore {
+		t.Errorf("ids = %d, has_more = %v past the end, want none", len(resp.IDs), resp.HasMore)
+	}
+	if len(f.simpleCalls) != 2 {
+		t.Fatalf("made %d calls, want the page and one for its total", len(f.simpleCalls))
+	}
+	page, total := f.simpleCalls[0], f.simpleCalls[1]
+	page.Off, page.Lim = 0, 1
+	if page != total {
+		t.Errorf("the total was asked for with other parameters\npage  %+v\ntotal %+v", page, total)
 	}
 }
 
-func sameOpt(a, b *string) bool {
-	if a == nil || b == nil {
-		return a == nil && b == nil
+// TestSimpleTotalCostsNoExtraStatement: only a page past the end needs one, and
+// no hits at all is an exact zero without asking again.
+func TestSimpleTotalCostsNoExtraStatement(t *testing.T) {
+	for _, corpus := range []int{0, 3, 137} {
+		f := &fakeQuerier{corpus: corpus}
+		resp := mustSearch(t, newTestService(f), Request{Query: "golang", Limit: 20})
+		if resp.Total == nil || *resp.Total != corpus {
+			t.Errorf("total = %s, want %d", totalOf(resp), corpus)
+		}
+		if len(f.simpleCalls) != 1 {
+			t.Errorf("%d hits took %d statements, want 1", corpus, len(f.simpleCalls))
+		}
 	}
-	return *a == *b
-}
-
-func optStrVal(s *string) string {
-	if s == nil {
-		return "<nil>"
-	}
-	return *s
 }
 
 // TestSimpleHasMoreIsExactAtTheLastPage proves has_more comes from the
@@ -225,16 +191,19 @@ func TestSimpleHasMoreIsExactAtTheLastPage(t *testing.T) {
 	}
 }
 
-// TestSimpleSkipCountOmitsTotalButKeepsHasMore proves skip_count elides the
-// COUNT round-trip entirely while has_more stays exact.
+// TestSimpleSkipCountOmitsTotalButKeepsHasMore proves skip_count omits the
+// total, never asks again for one, and leaves has_more exact.
 func TestSimpleSkipCountOmitsTotalButKeepsHasMore(t *testing.T) {
 	f := &fakeQuerier{corpus: 100}
 	resp, err := newTestService(f).Search(context.Background(), Request{Query: "golang", Limit: 20, SkipCount: true})
 	if err != nil {
 		t.Fatalf("search: %v", err)
 	}
-	if len(f.countCalls) != 0 {
-		t.Errorf("skip_count must not issue the COUNT query, got %d calls", len(f.countCalls))
+	if past := mustSearch(t, newTestService(f), Request{Query: "golang", Offset: 400, SkipCount: true}); past.Total != nil {
+		t.Errorf("total = %d past the end, want it omitted", *past.Total)
+	}
+	if len(f.simpleCalls) != 2 {
+		t.Errorf("two skip_count requests took %d statements, want 2", len(f.simpleCalls))
 	}
 	if resp.Total != nil {
 		t.Errorf("total = %d, want it omitted entirely under skip_count", *resp.Total)
@@ -244,12 +213,12 @@ func TestSimpleSkipCountOmitsTotalButKeepsHasMore(t *testing.T) {
 	}
 }
 
-// TestSimpleCountErrorSurfaces proves a failing count is an error, not a
-// silently-omitted total (which the client would read as skip_count).
-func TestSimpleCountErrorSurfaces(t *testing.T) {
-	f := &fakeQuerier{corpus: 10, countErr: errors.New("boom")}
+// TestSimpleErrorSurfaces proves a failing statement is an error, not an empty
+// page or a silently-omitted total (which the client would read as skip_count).
+func TestSimpleErrorSurfaces(t *testing.T) {
+	f := &fakeQuerier{corpus: 10, simpleErr: errors.New("boom")}
 	if _, err := newTestService(f).Search(context.Background(), Request{Query: "golang"}); err == nil {
-		t.Fatalf("want the count error surfaced, got nil")
+		t.Fatalf("want the error surfaced, got nil")
 	}
 }
 

@@ -375,7 +375,7 @@ paths:
           in: query
           required: false
           description: >-
-            When true, skip the simple-mode COUNT(*) and omit `total` from the
+            When true, omit the simple-mode `total` from the
             response. Defaults to false, i.e. the total IS computed. No effect in
             advanced mode, whose total is a by-product of the recall it already
             runs. `has_more` is exact either way.
@@ -994,7 +994,7 @@ components:
             hide_sensitive, tag, category, language, license), ignoring
             limit/offset.
             Omitted only when skip_count=true — absent means "not computed",
-            never "zero". In simple mode this is EXACT: it is a COUNT(*) over the
+            never "zero". In simple mode this is EXACT: it is a count over the
             same predicates the page query pages over, so
             `offset + len(ids) == total` is a reliable end-of-results test. In
             advanced mode it is the size of the stage-1 recall set the reranker

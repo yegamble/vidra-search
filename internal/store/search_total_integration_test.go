@@ -1,11 +1,9 @@
 //go:build integration
 
 // Integration coverage for the search total-hit contract (Response.Total /
-// TotalIsLowerBound / HasMore). These run the REAL SearchSimpleCount and
+// TotalIsLowerBound / HasMore). These run the REAL SearchSimple and
 // SearchAdvancedRecall SQL against live Postgres, which is the only place the
-// claim "the count shares the page query's predicates" can actually be proved —
-// the unit tests in internal/search can only prove the same parameters were
-// passed. Self-skips when DATABASE_URL / REDIS_URL are unset.
+// claim "the total is the number of rows the page query ranks" can be proved. Self-skips when DATABASE_URL / REDIS_URL are unset.
 package store_test
 
 import (
@@ -28,8 +26,8 @@ func mustTotal(t *testing.T, resp search.Response) int {
 
 // TestIntegrationSimpleTotalMatchesPageQueryUnderEveryFilter is the real-SQL
 // drift proof: with a limit far larger than the corpus the page IS the complete
-// result set, so `total == len(ids)` holds if and only if the COUNT applies the
-// same predicates the page query does. It is asserted separately for every
+// result set, so `total == len(ids)` holds if and only if the total counts
+// what the page query returns. It is asserted separately for every
 // filter the query supports, because a predicate can drift in just one of them.
 func TestIntegrationSimpleTotalMatchesPageQueryUnderEveryFilter(t *testing.T) {
 	env := newTestEnv(t)
@@ -84,8 +82,8 @@ func TestIntegrationSimpleTotalMatchesPageQueryUnderEveryFilter(t *testing.T) {
 			}
 			total := mustTotal(t, resp)
 			if total != len(resp.IDs) {
-				t.Errorf("total = %d but the unpaged page returned %d ids — the COUNT "+
-					"predicates have drifted from the page query's", total, len(resp.IDs))
+				t.Errorf("total = %d but the unpaged page returned %d ids — the total "+
+					"is not counting what the page query returns", total, len(resp.IDs))
 			}
 			if total != tc.want {
 				t.Errorf("total = %d, want %d", total, tc.want)
