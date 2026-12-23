@@ -199,6 +199,14 @@ type SearchServiceConfig struct {
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
+type SearchTagCount struct {
+	Tag         string    `json:"tag"`
+	IsSensitive bool      `json:"is_sensitive"`
+	Documents   int64     `json:"documents"`
+	Views       int64     `json:"views"`
+	VideoID     uuid.UUID `json:"video_id"`
+}
+
 type SearchUserSearchHistory struct {
 	UserID          uuid.UUID `json:"user_id"`
 	NormalizedQuery string    `json:"normalized_query"`
