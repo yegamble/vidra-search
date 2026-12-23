@@ -234,7 +234,7 @@ const relatedByOverlap = `-- name: RelatedByOverlap :many
 SELECT d.video_id, d.channel_id,
     ( (CASE WHEN d.category IS NOT NULL AND d.category = $1 THEN 1 ELSE 0 END)
     + (CASE WHEN d.language IS NOT NULL AND d.language = $2 THEN 1 ELSE 0 END)
-    + cardinality(ARRAY(SELECT unnest(d.tags) INTERSECT SELECT unnest($3::text[])))
+    + (SELECT count(*) FROM unnest($3::text[]) AS t WHERE t = ANY(d.tags))
     )::int AS overlap
 FROM search.documents d
 WHERE d.eligible
@@ -265,6 +265,8 @@ type RelatedByOverlapRow struct {
 }
 
 // Videos sharing tags/category/language with the seed, scored by overlap size.
+// @tags must hold no duplicates: each one a video has counts once. Set operations
+// on the tags gave the same number, but took most of the statement's time.
 func (q *Queries) RelatedByOverlap(ctx context.Context, arg RelatedByOverlapParams) ([]RelatedByOverlapRow, error) {
 	rows, err := q.db.Query(ctx, relatedByOverlap,
 		arg.Category,

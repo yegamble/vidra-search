@@ -11,10 +11,12 @@ LIMIT @lim::int;
 
 -- name: RelatedByOverlap :many
 -- Videos sharing tags/category/language with the seed, scored by overlap size.
+-- @tags must hold no duplicates: each one a video has counts once. Set operations
+-- on the tags gave the same number, but took most of the statement's time.
 SELECT d.video_id, d.channel_id,
     ( (CASE WHEN d.category IS NOT NULL AND d.category = sqlc.narg('category') THEN 1 ELSE 0 END)
     + (CASE WHEN d.language IS NOT NULL AND d.language = sqlc.narg('language') THEN 1 ELSE 0 END)
-    + cardinality(ARRAY(SELECT unnest(d.tags) INTERSECT SELECT unnest(@tags::text[])))
+    + (SELECT count(*) FROM unnest(@tags::text[]) AS t WHERE t = ANY(d.tags))
     )::int AS overlap
 FROM search.documents d
 WHERE d.eligible
