@@ -13,21 +13,46 @@ import (
 )
 
 const homeRecent = `-- name: HomeRecent :many
-SELECT d.video_id, d.channel_id
-FROM search.documents d
-WHERE d.eligible
-  AND (NOT $1::bool OR NOT d.is_sensitive)
-  AND ($2::uuid[] IS NULL OR d.video_id <> ALL($2::uuid[]))
-ORDER BY ($3::text IS NOT NULL AND d.language = $3) DESC,
-         d.published_at DESC NULLS LAST, d.video_id
-LIMIT $4::int
+WITH preferred AS MATERIALIZED (
+    (SELECT 0 AS grp, d.video_id, d.channel_id, d.published_at
+     FROM search.documents d
+     WHERE d.eligible
+       AND (NOT $2::bool OR NOT d.is_sensitive)
+       AND ($3::uuid[] IS NULL OR d.video_id <> ALL($3::uuid[]))
+       AND $4::text IS NOT NULL AND d.language IS NULL
+     ORDER BY d.published_at DESC NULLS LAST, d.video_id
+     LIMIT $1::int)
+    UNION ALL
+    (SELECT 1 AS grp, d.video_id, d.channel_id, d.published_at
+     FROM search.documents d
+     WHERE d.eligible
+       AND (NOT $2::bool OR NOT d.is_sensitive)
+       AND ($3::uuid[] IS NULL OR d.video_id <> ALL($3::uuid[]))
+       AND d.language = $4::text
+     ORDER BY d.published_at DESC NULLS LAST, d.video_id
+     LIMIT $1::int)
+), rest AS (
+    SELECT 2 AS grp, d.video_id, d.channel_id, d.published_at
+    FROM search.documents d
+    WHERE d.eligible
+      AND (NOT $2::bool OR NOT d.is_sensitive)
+      AND ($3::uuid[] IS NULL OR d.video_id <> ALL($3::uuid[]))
+      AND ($4::text IS NULL OR d.language <> $4::text)
+      AND (SELECT count(*) FROM preferred) < $1::int
+    ORDER BY d.published_at DESC NULLS LAST, d.video_id
+    LIMIT $1::int
+)
+SELECT r.video_id, r.channel_id
+FROM (SELECT grp, video_id, channel_id, published_at FROM preferred UNION ALL SELECT grp, video_id, channel_id, published_at FROM rest) r
+ORDER BY r.grp, r.published_at DESC NULLS LAST, r.video_id
+LIMIT $1::int
 `
 
 type HomeRecentParams struct {
+	Lim           int32       `json:"lim"`
 	HideSensitive bool        `json:"hide_sensitive"`
 	Exclude       []uuid.UUID `json:"exclude"`
 	Language      *string     `json:"language"`
-	Lim           int32       `json:"lim"`
 }
 
 type HomeRecentRow struct {
@@ -35,13 +60,19 @@ type HomeRecentRow struct {
 	ChannelID pgtype.UUID `json:"channel_id"`
 }
 
-// Freshest eligible videos, same-language preferred first.
+// Freshest eligible videos. With a language: documents with no language, then
+// that language, then the rest, newest first inside each. (No language sorts
+// first because the comparison is NULL there and DESC puts NULL first.)
+//
+// Each group is its own index-ordered read (0022). The rest is read only when
+// the first two did not fill the page: on a catalogue that is nearly all one
+// language, looking for other languages would walk the whole index.
 func (q *Queries) HomeRecent(ctx context.Context, arg HomeRecentParams) ([]HomeRecentRow, error) {
 	rows, err := q.db.Query(ctx, homeRecent,
+		arg.Lim,
 		arg.HideSensitive,
 		arg.Exclude,
 		arg.Language,
-		arg.Lim,
 	)
 	if err != nil {
 		return nil, err
