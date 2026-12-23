@@ -139,7 +139,7 @@ func (s *Service) relatedAdvanced(ctx context.Context, req RelatedRequest) (Resp
 			cs.add(r.VideoID, r.ChannelID, 0.5, ReasonSimilar, prioSimilar)
 		}
 	}
-	overlap, err := s.q.RelatedByOverlap(ctx, sqlcgen.RelatedByOverlapParams{
+	overlap, err := s.relatedByOverlap(ctx, sqlcgen.RelatedByOverlapParams{
 		Category: seed.Category, Language: seed.Language, Tags: distinct(seed.Tags),
 		HideSensitive: req.HideSensitive, VideoID: req.VideoID, Lim: int32(limit * 3),
 	})

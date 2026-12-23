@@ -40,6 +40,11 @@ const (
 	perChannelCap = 2
 	// sameChannelCap bounds the same-channel "similar" seed for related.
 	sameChannelCap = 2
+	// closeOverlap is the overlap from which RelatedByCloseOverlap misses nothing.
+	closeOverlap = 3
+	// maxCloseTags bounds the tag pairs RelatedByCloseOverlap looks up. Core
+	// allows five tags on a video.
+	maxCloseTags = 5
 )
 
 // Reason values (§1.4 enum).
@@ -57,6 +62,7 @@ type Querier interface {
 	GetDocument(ctx context.Context, videoID uuid.UUID) (sqlcgen.GetDocumentRow, error)
 	RelatedSameChannel(ctx context.Context, arg sqlcgen.RelatedSameChannelParams) ([]sqlcgen.RelatedSameChannelRow, error)
 	RelatedByOverlap(ctx context.Context, arg sqlcgen.RelatedByOverlapParams) ([]sqlcgen.RelatedByOverlapRow, error)
+	RelatedByCloseOverlap(ctx context.Context, arg sqlcgen.RelatedByCloseOverlapParams) ([]sqlcgen.RelatedByCloseOverlapRow, error)
 	PopularEligible(ctx context.Context, arg sqlcgen.PopularEligibleParams) ([]sqlcgen.PopularEligibleRow, error)
 	HomeTrending(ctx context.Context, arg sqlcgen.HomeTrendingParams) ([]sqlcgen.HomeTrendingRow, error)
 	RankedPopular(ctx context.Context, arg sqlcgen.RankedPopularParams) ([]sqlcgen.RankedPopularRow, error)
@@ -227,7 +233,7 @@ func (s *Service) relatedSimple(ctx context.Context, videoID uuid.UUID, limit in
 
 	// 2. Tag/category/language overlap.
 	if !comp.full() {
-		rows, err := s.q.RelatedByOverlap(ctx, sqlcgen.RelatedByOverlapParams{
+		rows, err := s.relatedByOverlap(ctx, sqlcgen.RelatedByOverlapParams{
 			Category: seed.Category, Language: seed.Language, Tags: distinct(seed.Tags),
 			HideSensitive: hideSensitive, VideoID: videoID, Lim: int32(limit * 3),
 		})
@@ -254,6 +260,37 @@ func (s *Service) relatedSimple(ctx context.Context, videoID uuid.UUID, limit in
 
 	resp.Items = comp.items()
 	return resp, nil
+}
+
+// relatedByOverlap returns what RelatedByOverlap does. That statement reads every
+// video sharing the category or the language, so the close matches are tried
+// first: when they alone fill the limit, no other video can displace them.
+func (s *Service) relatedByOverlap(ctx context.Context, p sqlcgen.RelatedByOverlapParams) ([]sqlcgen.RelatedByOverlapRow, error) {
+	most := len(p.Tags)
+	if p.Category != nil {
+		most++
+	}
+	if p.Language != nil {
+		most++
+	}
+	if len(p.Tags) == 0 || len(p.Tags) > maxCloseTags || most < closeOverlap {
+		return s.q.RelatedByOverlap(ctx, p)
+	}
+	near, err := s.q.RelatedByCloseOverlap(ctx, sqlcgen.RelatedByCloseOverlapParams{
+		Category: p.Category, Language: p.Language, Tags: p.Tags,
+		HideSensitive: p.HideSensitive, VideoID: p.VideoID, Lim: p.Lim,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(near) < int(p.Lim) || near[len(near)-1].Overlap < closeOverlap {
+		return s.q.RelatedByOverlap(ctx, p)
+	}
+	rows := make([]sqlcgen.RelatedByOverlapRow, len(near))
+	for i, r := range near {
+		rows[i] = sqlcgen.RelatedByOverlapRow(r)
+	}
+	return rows, nil
 }
 
 // homeSimple builds the home feed (§1.8 simple): a language-aware mix of

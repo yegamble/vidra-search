@@ -82,6 +82,63 @@ func TestIntegrationRelatedByOverlapMatchesTheSetStatement(t *testing.T) {
 	}
 }
 
+// Every video scoring 3 or more must come out of the close statement, once and
+// in the full statement's order, with whatever it adds after them.
+func TestIntegrationRelatedByCloseOverlapHoldsEveryCloseMatch(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	seedOverlapping(t, env)
+	var self uuid.UUID
+	if err := env.store.Pool.QueryRow(ctx, `SELECT video_id FROM search.documents
+		WHERE eligible AND category = 'music' AND language = 'en' AND tags @> '{a,b,c}' ORDER BY video_id LIMIT 1`).Scan(&self); err != nil {
+		t.Fatalf("find a seed: %v", err)
+	}
+	music, en := "music", "en"
+	seen := 0
+	for _, tags := range [][]string{{}, {"a"}, {"c", "a", "b"}, {"b", "x"}, {"x", ""}, {"", "a", "b", "c", "x"}} {
+		for _, p := range []sqlcgen.RelatedByOverlapParams{{Category: &music, Language: &en}, {Category: &music}, {Language: &en}, {}} {
+			for _, hide := range []bool{true, false} {
+				for _, id := range []uuid.UUID{uuid.Nil, self} {
+					p.Tags, p.HideSensitive, p.VideoID, p.Lim = tags, hide, id, 500
+					full, err := env.store.Queries().RelatedByOverlap(ctx, p)
+					if err != nil {
+						t.Fatalf("RelatedByOverlap: %v", err)
+					}
+					var want []sqlcgen.RelatedByCloseOverlapRow
+					for _, r := range full {
+						if r.Overlap >= 3 {
+							want = append(want, sqlcgen.RelatedByCloseOverlapRow(r))
+						}
+					}
+					got, err := env.store.Queries().RelatedByCloseOverlap(ctx, sqlcgen.RelatedByCloseOverlapParams{
+						Category: p.Category, Language: p.Language, Tags: tags, HideSensitive: hide, VideoID: id, Lim: 500,
+					})
+					if err != nil {
+						t.Fatalf("RelatedByCloseOverlap: %v", err)
+					}
+					seen += len(want)
+					ids := map[uuid.UUID]bool{}
+					for i, r := range got {
+						if ids[r.VideoID] {
+							t.Errorf("tags %q: %s comes twice", tags, r.VideoID)
+						}
+						ids[r.VideoID] = true
+						if i >= len(want) && r.Overlap >= 3 {
+							t.Errorf("tags %q: %v is not a match the full statement has", tags, r)
+						}
+					}
+					if len(got) < len(want) || fmt.Sprint(got[:len(want)]) != fmt.Sprint(want) {
+						t.Errorf("tags %q hide %v: got %v\nwant first %v", tags, hide, got, want)
+					}
+				}
+			}
+		}
+	}
+	if seen < 200 {
+		t.Fatalf("only %d close matches; too few to prove much", seen)
+	}
+}
+
 // A seed that lists a tag twice must not count it twice.
 func TestIntegrationRelatedIgnoresDuplicateSeedTags(t *testing.T) {
 	env := newTestEnv(t)

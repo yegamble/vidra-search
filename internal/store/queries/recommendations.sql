@@ -30,6 +30,42 @@ WHERE d.eligible
 ORDER BY overlap DESC, d.views DESC, d.published_at DESC NULLS LAST, d.video_id
 LIMIT @lim::int;
 
+-- name: RelatedByCloseOverlap :many
+-- The videos RelatedByOverlap scores 3 or more, and some it scores 2: those
+-- sharing a tag, the category and the language, and those sharing two tags. Rows
+-- scoring 3 or more are therefore exactly the first rows of RelatedByOverlap, at
+-- a fraction of the reading. The second branch leaves the first one's rows out,
+-- and finds a video by its two lowest shared tags only, so no video comes twice.
+-- @tags must hold no duplicates.
+SELECT c.video_id, c.channel_id, c.overlap
+FROM (
+    SELECT m.video_id, m.channel_id, m.views, m.published_at,
+        (2 + (SELECT count(*) FROM unnest(@tags::text[]) AS t WHERE t = ANY(m.tags)))::int AS overlap
+    FROM search.documents m
+    WHERE m.eligible
+      AND (NOT @hide_sensitive::bool OR NOT m.is_sensitive)
+      AND m.video_id <> @video_id
+      AND m.category = sqlc.narg('category') AND m.language = sqlc.narg('language')
+      AND m.tags && @tags::text[]
+    UNION ALL
+    SELECT m.video_id, m.channel_id, m.views, m.published_at,
+        ( (CASE WHEN m.category IS NOT NULL AND m.category = sqlc.narg('category') THEN 1 ELSE 0 END)
+        + (CASE WHEN m.language IS NOT NULL AND m.language = sqlc.narg('language') THEN 1 ELSE 0 END)
+        + (SELECT count(*) FROM unnest(@tags::text[]) AS t WHERE t = ANY(m.tags))
+        )::int AS overlap
+    FROM unnest(@tags::text[]) AS a
+    JOIN unnest(@tags::text[]) AS b ON a < b
+    JOIN search.documents m ON m.tags @> ARRAY[a, b]
+    WHERE m.eligible
+      AND (NOT @hide_sensitive::bool OR NOT m.is_sensitive)
+      AND m.video_id <> @video_id
+      AND (m.category = sqlc.narg('category') AND m.language = sqlc.narg('language')) IS NOT TRUE
+      AND NOT EXISTS (SELECT 1 FROM unnest(@tags::text[]) AS t WHERE t < b AND t <> a AND t = ANY(m.tags))
+    OFFSET 0 -- a fence: without it the planner does not read in parallel
+) c
+ORDER BY c.overlap DESC, c.views DESC, c.published_at DESC NULLS LAST, c.video_id
+LIMIT @lim::int;
+
 -- name: PopularEligible :many
 -- Top eligible videos by views, excluding a caller-supplied set (self + picks).
 SELECT d.video_id, d.channel_id
