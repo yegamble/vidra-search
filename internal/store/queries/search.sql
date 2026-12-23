@@ -6,58 +6,76 @@
 -- hide_sensitive + optional tag/category/language/license filters are applied
 -- in SQL.
 -- Order is fully deterministic: score DESC, then newest, then id.
-WITH q AS (
-    SELECT websearch_to_tsquery('simple', @query::text) AS tsq
-)
-SELECT d.video_id,
-    ( 0.5 * ts_rank_cd(d.tsv, q.tsq)
+--
+-- `total` is the exact hit count, the same on every row. It comes from the same
+-- pass as the page, because ranking has to visit every hit anyway.
+--
+-- Each kind of match is its own branch, so each can use its own index. As one OR,
+-- a common word made Postgres test every title in the index for similarity. The
+-- branches must stay disjoint: each excludes the ones before it, or a document
+-- would be returned and counted twice.
+--
+-- Resemblance has two branches and the query's length picks one: up to four
+-- trigrams (three letters) it starts from the titles short enough to qualify
+-- (0025), beyond that from the trigram index. show_limit() is the threshold
+-- the % operator uses.
+--
+-- The tag branch is skipped for plain words. Tags are part of tsv, so a document
+-- tagged with exactly those words already matched in the first branch, and the
+-- tag branch would read all of them to reject them. Punctuation, and "or", can
+-- mean something else to websearch_to_tsquery, so those queries keep it.
+--
+-- Tags are compared through a text cast, not a subquery over unnest(d.tags): it
+-- gives the same answer and leaves the scoring free to run in parallel workers.
+-- OFFSET 0 keeps it there: without that fence the planner merges the two levels
+-- and scores every hit in the one process that counts them.
+SELECT h.video_id, h.score, count(*) OVER ()::bigint AS total
+FROM (
+  SELECT d.video_id, d.published_at,
+    ( 0.5 * ts_rank_cd(d.tsv, websearch_to_tsquery('simple', @query::text))
     + 0.2 * COALESCE(similarity(lower(d.title), @query::text), 0)
     + 0.1 * (
         (CASE WHEN lower(d.title) = @query::text THEN 1.0 ELSE 0.0 END)
       + (CASE WHEN lower(coalesce(d.channel_name, '')) = @query::text THEN 0.5 ELSE 0.0 END)
-      + (CASE WHEN @query::text = ANY(SELECT lower(x) FROM unnest(d.tags) AS x) THEN 0.5 ELSE 0.0 END)
+      + (CASE WHEN @query::text = ANY(lower(d.tags::text)::text[]) THEN 0.5 ELSE 0.0 END)
       )
     + 0.1 * (ln(1 + d.views) / 20.0)
     + 0.1 * exp(-ln(2) * (EXTRACT(EPOCH FROM (now() - COALESCE(d.published_at, d.source_updated_at))) / 2592000.0))
     )::double precision AS score
-FROM search.documents d, q
-WHERE d.eligible
-  AND (NOT @hide_sensitive::bool OR NOT d.is_sensitive)
-  AND (
-        d.tsv @@ q.tsq
-     OR lower(d.title) % @query::text
-     OR d.tags @> ARRAY[@query::text]
-     OR lower(d.channel_name) = @query::text
-      )
-  AND (sqlc.narg('tag')::text IS NULL OR sqlc.narg('tag') = ANY(d.tags))
-  AND (sqlc.narg('category')::text IS NULL OR d.category = sqlc.narg('category'))
-  AND (sqlc.narg('language')::text IS NULL OR d.language = sqlc.narg('language'))
-  AND (sqlc.narg('license')::text IS NULL OR d.license = sqlc.narg('license'))
-ORDER BY score DESC, d.published_at DESC NULLS LAST, d.video_id
+  FROM (
+    SELECT m.* FROM search.documents m
+    WHERE m.tsv @@ websearch_to_tsquery('simple', @query::text)
+    UNION ALL
+    SELECT m.* FROM search.documents m
+    WHERE cardinality(show_trgm(@query::text)) <= 4
+      AND cardinality(show_trgm(lower(m.title))) <= ceil(cardinality(show_trgm(@query::text)) / show_limit())::int
+      AND similarity(lower(m.title), @query::text) >= show_limit()
+      AND NOT m.tsv @@ websearch_to_tsquery('simple', @query::text)
+    UNION ALL
+    SELECT m.* FROM search.documents m
+    WHERE cardinality(show_trgm(@query::text)) > 4
+      AND lower(m.title) % @query::text
+      AND NOT m.tsv @@ websearch_to_tsquery('simple', @query::text)
+    UNION ALL
+    SELECT m.* FROM search.documents m
+    WHERE (@query::text !~ '^[[:alnum:] ]+$' OR @query::text ~ '(^| )or( |$)')
+      AND m.tags @> ARRAY[@query::text]
+      AND NOT m.tsv @@ websearch_to_tsquery('simple', @query::text)
+      AND NOT lower(m.title) % @query::text
+    UNION ALL
+    SELECT m.* FROM search.documents m
+    WHERE lower(m.channel_name) = @query::text
+      AND NOT m.tsv @@ websearch_to_tsquery('simple', @query::text)
+      AND NOT lower(m.title) % @query::text
+      AND NOT m.tags @> ARRAY[@query::text]
+  ) d
+  WHERE d.eligible
+    AND (NOT @hide_sensitive::bool OR NOT d.is_sensitive)
+    AND (sqlc.narg('tag')::text IS NULL OR sqlc.narg('tag') = ANY(d.tags))
+    AND (sqlc.narg('category')::text IS NULL OR d.category = sqlc.narg('category'))
+    AND (sqlc.narg('language')::text IS NULL OR d.language = sqlc.narg('language'))
+    AND (sqlc.narg('license')::text IS NULL OR d.license = sqlc.narg('license'))
+  OFFSET 0
+) h
+ORDER BY h.score DESC, h.published_at DESC NULLS LAST, h.video_id
 LIMIT @lim::int OFFSET @off::int;
-
--- name: SearchSimpleCount :one
--- Total hit count for simple-mode search: COUNT(*) over EXACTLY the predicates
--- SearchSimple pages over, with no ORDER BY / LIMIT / OFFSET. The scoring
--- expression is irrelevant to the count, so only the FROM + WHERE are shared —
--- and they must stay byte-identical to SearchSimple's. A count whose predicates
--- drift from the page query's is worse than no count at all, so edit the two
--- WHERE clauses together; TestSearchCountSharesSimpleWherePredicates (internal/
--- store) fails the build if they ever diverge.
-WITH q AS (
-    SELECT websearch_to_tsquery('simple', @query::text) AS tsq
-)
-SELECT count(*)::bigint AS total
-FROM search.documents d, q
-WHERE d.eligible
-  AND (NOT @hide_sensitive::bool OR NOT d.is_sensitive)
-  AND (
-        d.tsv @@ q.tsq
-     OR lower(d.title) % @query::text
-     OR d.tags @> ARRAY[@query::text]
-     OR lower(d.channel_name) = @query::text
-      )
-  AND (sqlc.narg('tag')::text IS NULL OR sqlc.narg('tag') = ANY(d.tags))
-  AND (sqlc.narg('category')::text IS NULL OR d.category = sqlc.narg('category'))
-  AND (sqlc.narg('language')::text IS NULL OR d.language = sqlc.narg('language'))
-  AND (sqlc.narg('license')::text IS NULL OR d.license = sqlc.narg('license'));

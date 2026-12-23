@@ -12,34 +12,55 @@ import (
 )
 
 const searchSimple = `-- name: SearchSimple :many
-WITH q AS (
-    SELECT websearch_to_tsquery('simple', $1::text) AS tsq
-)
-SELECT d.video_id,
-    ( 0.5 * ts_rank_cd(d.tsv, q.tsq)
+SELECT h.video_id, h.score, count(*) OVER ()::bigint AS total
+FROM (
+  SELECT d.video_id, d.published_at,
+    ( 0.5 * ts_rank_cd(d.tsv, websearch_to_tsquery('simple', $1::text))
     + 0.2 * COALESCE(similarity(lower(d.title), $1::text), 0)
     + 0.1 * (
         (CASE WHEN lower(d.title) = $1::text THEN 1.0 ELSE 0.0 END)
       + (CASE WHEN lower(coalesce(d.channel_name, '')) = $1::text THEN 0.5 ELSE 0.0 END)
-      + (CASE WHEN $1::text = ANY(SELECT lower(x) FROM unnest(d.tags) AS x) THEN 0.5 ELSE 0.0 END)
+      + (CASE WHEN $1::text = ANY(lower(d.tags::text)::text[]) THEN 0.5 ELSE 0.0 END)
       )
     + 0.1 * (ln(1 + d.views) / 20.0)
     + 0.1 * exp(-ln(2) * (EXTRACT(EPOCH FROM (now() - COALESCE(d.published_at, d.source_updated_at))) / 2592000.0))
     )::double precision AS score
-FROM search.documents d, q
-WHERE d.eligible
-  AND (NOT $2::bool OR NOT d.is_sensitive)
-  AND (
-        d.tsv @@ q.tsq
-     OR lower(d.title) % $1::text
-     OR d.tags @> ARRAY[$1::text]
-     OR lower(d.channel_name) = $1::text
-      )
-  AND ($3::text IS NULL OR $3 = ANY(d.tags))
-  AND ($4::text IS NULL OR d.category = $4)
-  AND ($5::text IS NULL OR d.language = $5)
-  AND ($6::text IS NULL OR d.license = $6)
-ORDER BY score DESC, d.published_at DESC NULLS LAST, d.video_id
+  FROM (
+    SELECT m.video_id, m.kind, m.channel_id, m.channel_handle, m.channel_name, m.owner_id, m.title, m.description, m.tags, m.category, m.language, m.duration_seconds, m.is_sensitive, m.eligible, m.suppressed_reason, m.views, m.likes, m.published_at, m.source_updated_at, m.indexed_at, m.reconcile_run_id, m.tsv, m.license FROM search.documents m
+    WHERE m.tsv @@ websearch_to_tsquery('simple', $1::text)
+    UNION ALL
+    SELECT m.video_id, m.kind, m.channel_id, m.channel_handle, m.channel_name, m.owner_id, m.title, m.description, m.tags, m.category, m.language, m.duration_seconds, m.is_sensitive, m.eligible, m.suppressed_reason, m.views, m.likes, m.published_at, m.source_updated_at, m.indexed_at, m.reconcile_run_id, m.tsv, m.license FROM search.documents m
+    WHERE cardinality(show_trgm($1::text)) <= 4
+      AND cardinality(show_trgm(lower(m.title))) <= ceil(cardinality(show_trgm($1::text)) / show_limit())::int
+      AND similarity(lower(m.title), $1::text) >= show_limit()
+      AND NOT m.tsv @@ websearch_to_tsquery('simple', $1::text)
+    UNION ALL
+    SELECT m.video_id, m.kind, m.channel_id, m.channel_handle, m.channel_name, m.owner_id, m.title, m.description, m.tags, m.category, m.language, m.duration_seconds, m.is_sensitive, m.eligible, m.suppressed_reason, m.views, m.likes, m.published_at, m.source_updated_at, m.indexed_at, m.reconcile_run_id, m.tsv, m.license FROM search.documents m
+    WHERE cardinality(show_trgm($1::text)) > 4
+      AND lower(m.title) % $1::text
+      AND NOT m.tsv @@ websearch_to_tsquery('simple', $1::text)
+    UNION ALL
+    SELECT m.video_id, m.kind, m.channel_id, m.channel_handle, m.channel_name, m.owner_id, m.title, m.description, m.tags, m.category, m.language, m.duration_seconds, m.is_sensitive, m.eligible, m.suppressed_reason, m.views, m.likes, m.published_at, m.source_updated_at, m.indexed_at, m.reconcile_run_id, m.tsv, m.license FROM search.documents m
+    WHERE ($1::text !~ '^[[:alnum:] ]+$' OR $1::text ~ '(^| )or( |$)')
+      AND m.tags @> ARRAY[$1::text]
+      AND NOT m.tsv @@ websearch_to_tsquery('simple', $1::text)
+      AND NOT lower(m.title) % $1::text
+    UNION ALL
+    SELECT m.video_id, m.kind, m.channel_id, m.channel_handle, m.channel_name, m.owner_id, m.title, m.description, m.tags, m.category, m.language, m.duration_seconds, m.is_sensitive, m.eligible, m.suppressed_reason, m.views, m.likes, m.published_at, m.source_updated_at, m.indexed_at, m.reconcile_run_id, m.tsv, m.license FROM search.documents m
+    WHERE lower(m.channel_name) = $1::text
+      AND NOT m.tsv @@ websearch_to_tsquery('simple', $1::text)
+      AND NOT lower(m.title) % $1::text
+      AND NOT m.tags @> ARRAY[$1::text]
+  ) d
+  WHERE d.eligible
+    AND (NOT $2::bool OR NOT d.is_sensitive)
+    AND ($3::text IS NULL OR $3 = ANY(d.tags))
+    AND ($4::text IS NULL OR d.category = $4)
+    AND ($5::text IS NULL OR d.language = $5)
+    AND ($6::text IS NULL OR d.license = $6)
+  OFFSET 0
+) h
+ORDER BY h.score DESC, h.published_at DESC NULLS LAST, h.video_id
 LIMIT $8::int OFFSET $7::int
 `
 
@@ -57,6 +78,7 @@ type SearchSimpleParams struct {
 type SearchSimpleRow struct {
 	VideoID uuid.UUID `json:"video_id"`
 	Score   float64   `json:"score"`
+	Total   int64     `json:"total"`
 }
 
 // Simple-mode hybrid search (§1.7). Candidate recall unions full-text
@@ -66,6 +88,29 @@ type SearchSimpleRow struct {
 // hide_sensitive + optional tag/category/language/license filters are applied
 // in SQL.
 // Order is fully deterministic: score DESC, then newest, then id.
+//
+// `total` is the exact hit count, the same on every row. It comes from the same
+// pass as the page, because ranking has to visit every hit anyway.
+//
+// Each kind of match is its own branch, so each can use its own index. As one OR,
+// a common word made Postgres test every title in the index for similarity. The
+// branches must stay disjoint: each excludes the ones before it, or a document
+// would be returned and counted twice.
+//
+// Resemblance has two branches and the query's length picks one: up to four
+// trigrams (three letters) it starts from the titles short enough to qualify
+// (0025), beyond that from the trigram index. show_limit() is the threshold
+// the % operator uses.
+//
+// The tag branch is skipped for plain words. Tags are part of tsv, so a document
+// tagged with exactly those words already matched in the first branch, and the
+// tag branch would read all of them to reject them. Punctuation, and "or", can
+// mean something else to websearch_to_tsquery, so those queries keep it.
+//
+// Tags are compared through a text cast, not a subquery over unnest(d.tags): it
+// gives the same answer and leaves the scoring free to run in parallel workers.
+// OFFSET 0 keeps it there: without that fence the planner merges the two levels
+// and scores every hit in the one process that counts them.
 func (q *Queries) SearchSimple(ctx context.Context, arg SearchSimpleParams) ([]SearchSimpleRow, error) {
 	rows, err := q.db.Query(ctx, searchSimple,
 		arg.Query,
@@ -84,7 +129,7 @@ func (q *Queries) SearchSimple(ctx context.Context, arg SearchSimpleParams) ([]S
 	var items []SearchSimpleRow
 	for rows.Next() {
 		var i SearchSimpleRow
-		if err := rows.Scan(&i.VideoID, &i.Score); err != nil {
+		if err := rows.Scan(&i.VideoID, &i.Score, &i.Total); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -93,54 +138,4 @@ func (q *Queries) SearchSimple(ctx context.Context, arg SearchSimpleParams) ([]S
 		return nil, err
 	}
 	return items, nil
-}
-
-const searchSimpleCount = `-- name: SearchSimpleCount :one
-WITH q AS (
-    SELECT websearch_to_tsquery('simple', $2::text) AS tsq
-)
-SELECT count(*)::bigint AS total
-FROM search.documents d, q
-WHERE d.eligible
-  AND (NOT $1::bool OR NOT d.is_sensitive)
-  AND (
-        d.tsv @@ q.tsq
-     OR lower(d.title) % $2::text
-     OR d.tags @> ARRAY[$2::text]
-     OR lower(d.channel_name) = $2::text
-      )
-  AND ($3::text IS NULL OR $3 = ANY(d.tags))
-  AND ($4::text IS NULL OR d.category = $4)
-  AND ($5::text IS NULL OR d.language = $5)
-  AND ($6::text IS NULL OR d.license = $6)
-`
-
-type SearchSimpleCountParams struct {
-	HideSensitive bool    `json:"hide_sensitive"`
-	Query         string  `json:"query"`
-	Tag           *string `json:"tag"`
-	Category      *string `json:"category"`
-	Language      *string `json:"language"`
-	License       *string `json:"license"`
-}
-
-// Total hit count for simple-mode search: COUNT(*) over EXACTLY the predicates
-// SearchSimple pages over, with no ORDER BY / LIMIT / OFFSET. The scoring
-// expression is irrelevant to the count, so only the FROM + WHERE are shared —
-// and they must stay byte-identical to SearchSimple's. A count whose predicates
-// drift from the page query's is worse than no count at all, so edit the two
-// WHERE clauses together; TestSearchCountSharesSimpleWherePredicates (internal/
-// store) fails the build if they ever diverge.
-func (q *Queries) SearchSimpleCount(ctx context.Context, arg SearchSimpleCountParams) (int64, error) {
-	row := q.db.QueryRow(ctx, searchSimpleCount,
-		arg.HideSensitive,
-		arg.Query,
-		arg.Tag,
-		arg.Category,
-		arg.Language,
-		arg.License,
-	)
-	var total int64
-	err := row.Scan(&total)
-	return total, err
 }
