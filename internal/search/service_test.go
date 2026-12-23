@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"reflect"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -43,6 +45,9 @@ type fakeQuerier struct {
 	simpleErr error
 	countErr  error
 	commonErr error
+
+	// onCount and onCommon, when set, run at the start of their statements.
+	onCount, onCommon func()
 }
 
 func (f *fakeQuerier) SearchSimple(_ context.Context, arg sqlcgen.SearchSimpleParams) ([]sqlcgen.SearchSimpleRow, error) {
@@ -58,10 +63,16 @@ func (f *fakeQuerier) SearchSimple(_ context.Context, arg sqlcgen.SearchSimplePa
 }
 
 func (f *fakeQuerier) CountWordMatches(_ context.Context, arg sqlcgen.CountWordMatchesParams) (int64, error) {
+	if f.onCount != nil {
+		f.onCount()
+	}
 	return int64(min(f.corpus, int(arg.Ceiling))), f.countErr
 }
 
 func (f *fakeQuerier) SearchCommon(_ context.Context, arg sqlcgen.SearchCommonParams) ([]sqlcgen.SearchCommonRow, error) {
+	if f.onCommon != nil {
+		f.onCommon()
+	}
 	f.commonCalls = append(f.commonCalls, arg)
 	rows := []sqlcgen.SearchCommonRow{}
 	for i := int(arg.Off); i < f.pool && len(rows) < int(arg.Lim); i++ {
@@ -522,4 +533,96 @@ func mustSearch(t *testing.T, svc *Service, req Request) Response {
 		t.Fatalf("search %+v: %v", req, err)
 	}
 	return resp
+}
+
+// A query known to be common is ranked while its words are counted; any other
+// is not ranked until the count says so.
+func TestCommonQueryIsRankedWhileItIsCounted(t *testing.T) {
+	f := &fakeQuerier{corpus: CommonMatches, pool: 2000}
+	svc := NewService(f, nil, nil, nil, nil)
+	search := func(req Request) Response {
+		t.Helper()
+		resp, err := svc.Search(context.Background(), req)
+		if err != nil {
+			t.Fatalf("Search: %v", err)
+		}
+		return resp
+	}
+
+	counted := false
+	f.onCount = func() { counted = true }
+	f.onCommon = func() {
+		if !counted {
+			t.Error("a query not known to be common was ranked before it was counted")
+		}
+	}
+	first := search(Request{Query: "sunset"})
+
+	ranking := make(chan struct{})
+	f.onCommon = func() { close(ranking) }
+	f.onCount = func() {
+		select {
+		case <-ranking:
+		case <-time.After(5 * time.Second):
+			t.Error("the ranking did not start while the words were counted")
+		}
+	}
+	if second := search(Request{Query: "sunset"}); !reflect.DeepEqual(first, second) {
+		t.Errorf("second search = %+v, want the same as the first", second)
+	}
+
+	// The same words in one category are another matter.
+	f.onCount, f.onCommon = func() {
+		time.Sleep(50 * time.Millisecond) // long enough for an early ranking to start
+		counted = true
+	}, func() {
+		if !counted {
+			t.Error("a filter not searched before was taken for common")
+		}
+	}
+	counted = false
+	search(Request{Query: "sunset", Category: "music"})
+}
+
+// The hint must never decide the answer: a query that stopped being common is
+// ranked in full, with its exact total, and is no longer started early.
+func TestCommonQueryThatBecomesRareIsCountedExactly(t *testing.T) {
+	f := &fakeQuerier{corpus: CommonMatches, pool: 2000}
+	svc := NewService(f, nil, nil, nil, nil)
+	ctx := context.Background()
+	if _, err := svc.Search(ctx, Request{Query: "sunset"}); err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+	f.corpus = CommonMatches - 1
+	for range 2 {
+		resp, err := svc.Search(ctx, Request{Query: "sunset"})
+		if err != nil {
+			t.Fatalf("Search: %v", err)
+		}
+		if resp.TotalIsLowerBound || resp.Total == nil || *resp.Total != CommonMatches-1 {
+			t.Errorf("total = %v (lower bound %v), want exactly %d", resp.Total, resp.TotalIsLowerBound, CommonMatches-1)
+		}
+	}
+	if len(f.commonCalls) != 2 {
+		t.Errorf("ranked %d times as common, want 2: once when it was, once before finding out", len(f.commonCalls))
+	}
+	// An early ranking that fails does not matter once the query is not common.
+	f.corpus = CommonMatches
+	if _, err := svc.Search(ctx, Request{Query: "sunset"}); err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+	f.corpus, f.commonErr = CommonMatches-1, errors.New("boom")
+	if _, err := svc.Search(ctx, Request{Query: "sunset"}); err != nil {
+		t.Errorf("Search: %v", err)
+	}
+}
+
+func TestCommonQueriesAreBounded(t *testing.T) {
+	var c commonQueries
+	for i := range 3 * commonRemembered {
+		c.set(commonQuery{query: strconv.Itoa(i)}, true)
+	}
+	if len(c.seen) > commonRemembered {
+		t.Errorf("remembers %d queries, want at most %d", len(c.seen), commonRemembered)
+	}
 }
