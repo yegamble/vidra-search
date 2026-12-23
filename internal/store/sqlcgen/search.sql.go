@@ -11,6 +11,157 @@ import (
 	"github.com/google/uuid"
 )
 
+const countWordMatches = `-- name: CountWordMatches :one
+SELECT count(*) FROM (
+  SELECT 1 FROM search.documents d
+  WHERE d.eligible
+    AND d.tsv @@ websearch_to_tsquery('simple', $1::text)
+    AND (NOT $2::bool OR NOT d.is_sensitive)
+    AND ($3::text IS NULL OR $3 = ANY(d.tags))
+    AND ($4::text IS NULL OR d.category = $4)
+    AND ($5::text IS NULL OR d.language = $5)
+    AND ($6::text IS NULL OR d.license = $6)
+  LIMIT $7::int
+) c
+`
+
+type CountWordMatchesParams struct {
+	Query         string  `json:"query"`
+	HideSensitive bool    `json:"hide_sensitive"`
+	Tag           *string `json:"tag"`
+	Category      *string `json:"category"`
+	Language      *string `json:"language"`
+	License       *string `json:"license"`
+	Ceiling       int32   `json:"ceiling"`
+}
+
+// How many documents contain the query's words and pass the filters, counting no
+// further than the ceiling. SearchSimple's other kinds of match are left out:
+// they cannot make a word common.
+func (q *Queries) CountWordMatches(ctx context.Context, arg CountWordMatchesParams) (int64, error) {
+	row := q.db.QueryRow(ctx, countWordMatches,
+		arg.Query,
+		arg.HideSensitive,
+		arg.Tag,
+		arg.Category,
+		arg.Language,
+		arg.License,
+		arg.Ceiling,
+	)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const searchCommon = `-- name: SearchCommon :many
+SELECT h.video_id, h.score, count(*) OVER ()::bigint AS pool
+FROM (
+  SELECT d.video_id, d.published_at,
+    ( 0.5 * ts_rank_cd(d.tsv, websearch_to_tsquery('simple', $1::text))
+    + 0.2 * COALESCE(similarity(lower(d.title), $1::text), 0)
+    + 0.1 * (
+        (CASE WHEN lower(d.title) = $1::text THEN 1.0 ELSE 0.0 END)
+      + (CASE WHEN lower(coalesce(d.channel_name, '')) = $1::text THEN 0.5 ELSE 0.0 END)
+      + (CASE WHEN $1::text = ANY(lower(d.tags::text)::text[]) THEN 0.5 ELSE 0.0 END)
+      )
+    + 0.1 * (ln(1 + d.views) / 20.0)
+    + 0.1 * exp(-ln(2) * (EXTRACT(EPOCH FROM (now() - COALESCE(d.published_at, d.source_updated_at))) / 2592000.0))
+    )::double precision AS score
+  FROM search.documents d
+  WHERE d.eligible
+    AND (NOT $2::bool OR NOT d.is_sensitive)
+    AND ($3::text IS NULL OR $3 = ANY(d.tags))
+    AND ($4::text IS NULL OR d.category = $4)
+    AND ($5::text IS NULL OR d.language = $5)
+    AND ($6::text IS NULL OR d.license = $6)
+    AND d.video_id IN (
+      (SELECT n.video_id FROM (
+        SELECT e.video_id, e.tsv, e.published_at FROM search.documents e
+        WHERE e.eligible
+        ORDER BY e.published_at DESC NULLS LAST, e.video_id
+        LIMIT $7::int
+      ) n
+       WHERE n.tsv @@ websearch_to_tsquery('simple', $1::text)
+       ORDER BY n.published_at DESC NULLS LAST, n.video_id
+       LIMIT $8::int)
+      UNION
+      (SELECT v.video_id FROM search.popular_documents p
+       JOIN search.documents v ON v.video_id = p.video_id
+       WHERE v.tsv @@ websearch_to_tsquery('simple', $1::text)
+       ORDER BY p.position
+       LIMIT $8::int)
+      UNION
+      (SELECT t.video_id FROM search.documents t
+       WHERE t.eligible AND lower(t.title) = $1::text AND t.tsv @@ websearch_to_tsquery('simple', $1::text)
+       ORDER BY t.published_at DESC NULLS LAST, t.video_id
+       LIMIT 1000)
+    )
+  OFFSET 0
+) h
+WHERE EXISTS (SELECT 1 FROM search.popular_documents)
+ORDER BY h.score DESC, h.published_at DESC NULLS LAST, h.video_id
+LIMIT $10::int OFFSET $9::int
+`
+
+type SearchCommonParams struct {
+	Query         string  `json:"query"`
+	HideSensitive bool    `json:"hide_sensitive"`
+	Tag           *string `json:"tag"`
+	Category      *string `json:"category"`
+	Language      *string `json:"language"`
+	License       *string `json:"license"`
+	Newest        int32   `json:"newest"`
+	Each          int32   `json:"each"`
+	Off           int32   `json:"off"`
+	Lim           int32   `json:"lim"`
+}
+
+type SearchCommonRow struct {
+	VideoID uuid.UUID `json:"video_id"`
+	Score   float64   `json:"score"`
+	Pool    int64     `json:"pool"`
+}
+
+// SearchSimple for a word so common that ranking every match takes too long. It
+// ranks the matches among the newest documents, the most viewed (0026), and
+// those titled exactly like the query, with the same score and order. `pool` is
+// how many it ranked, the same on every row.
+//
+// The newest are bounded by documents READ, not by matches found: a word used
+// only in old videos would otherwise walk the whole index. `each` caps what the
+// newest and the most viewed contribute, for words in nearly every document. No
+// rows come back until the most-viewed list exists.
+func (q *Queries) SearchCommon(ctx context.Context, arg SearchCommonParams) ([]SearchCommonRow, error) {
+	rows, err := q.db.Query(ctx, searchCommon,
+		arg.Query,
+		arg.HideSensitive,
+		arg.Tag,
+		arg.Category,
+		arg.Language,
+		arg.License,
+		arg.Newest,
+		arg.Each,
+		arg.Off,
+		arg.Lim,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []SearchCommonRow
+	for rows.Next() {
+		var i SearchCommonRow
+		if err := rows.Scan(&i.VideoID, &i.Score, &i.Pool); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const searchSimple = `-- name: SearchSimple :many
 SELECT h.video_id, h.score, count(*) OVER ()::bigint AS total
 FROM (

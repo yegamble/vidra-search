@@ -60,10 +60,11 @@ func poolConfig(databaseURL string) (*pgxpool.Config, error) {
 	params := cfg.ConnConfig.RuntimeParams
 	params["search_path"] = "search,public"
 	// Search scores every hit of a common word, and Postgres prices that work at
-	// almost nothing but passing rows between processes highly, so it scored them
-	// all in one process. At 4 MB, its default, it also forgot which rows matched
-	// and re-tested whole pages. Either setting can be overridden in DATABASE_URL.
-	for name, value := range map[string]string{"parallel_tuple_cost": "0", "work_mem": "16MB"} {
+	// almost nothing but starting workers and passing rows to them highly, so it
+	// did it all in one process. At 4 MB, its default, it also forgot which rows
+	// matched and re-tested whole pages. Each setting can be overridden in
+	// DATABASE_URL.
+	for name, value := range map[string]string{"parallel_setup_cost": "100", "parallel_tuple_cost": "0", "work_mem": "16MB"} {
 		if _, set := params[name]; !set {
 			params[name] = value
 		}

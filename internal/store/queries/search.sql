@@ -79,3 +79,77 @@ FROM (
 ) h
 ORDER BY h.score DESC, h.published_at DESC NULLS LAST, h.video_id
 LIMIT @lim::int OFFSET @off::int;
+
+-- name: CountWordMatches :one
+-- How many documents contain the query's words and pass the filters, counting no
+-- further than the ceiling. SearchSimple's other kinds of match are left out:
+-- they cannot make a word common.
+SELECT count(*) FROM (
+  SELECT 1 FROM search.documents d
+  WHERE d.eligible
+    AND d.tsv @@ websearch_to_tsquery('simple', @query::text)
+    AND (NOT @hide_sensitive::bool OR NOT d.is_sensitive)
+    AND (sqlc.narg('tag')::text IS NULL OR sqlc.narg('tag') = ANY(d.tags))
+    AND (sqlc.narg('category')::text IS NULL OR d.category = sqlc.narg('category'))
+    AND (sqlc.narg('language')::text IS NULL OR d.language = sqlc.narg('language'))
+    AND (sqlc.narg('license')::text IS NULL OR d.license = sqlc.narg('license'))
+  LIMIT @ceiling::int
+) c;
+
+-- name: SearchCommon :many
+-- SearchSimple for a word so common that ranking every match takes too long. It
+-- ranks the matches among the newest documents, the most viewed (0026), and
+-- those titled exactly like the query, with the same score and order. `pool` is
+-- how many it ranked, the same on every row.
+--
+-- The newest are bounded by documents READ, not by matches found: a word used
+-- only in old videos would otherwise walk the whole index. `each` caps what the
+-- newest and the most viewed contribute, for words in nearly every document. No
+-- rows come back until the most-viewed list exists.
+SELECT h.video_id, h.score, count(*) OVER ()::bigint AS pool
+FROM (
+  SELECT d.video_id, d.published_at,
+    ( 0.5 * ts_rank_cd(d.tsv, websearch_to_tsquery('simple', @query::text))
+    + 0.2 * COALESCE(similarity(lower(d.title), @query::text), 0)
+    + 0.1 * (
+        (CASE WHEN lower(d.title) = @query::text THEN 1.0 ELSE 0.0 END)
+      + (CASE WHEN lower(coalesce(d.channel_name, '')) = @query::text THEN 0.5 ELSE 0.0 END)
+      + (CASE WHEN @query::text = ANY(lower(d.tags::text)::text[]) THEN 0.5 ELSE 0.0 END)
+      )
+    + 0.1 * (ln(1 + d.views) / 20.0)
+    + 0.1 * exp(-ln(2) * (EXTRACT(EPOCH FROM (now() - COALESCE(d.published_at, d.source_updated_at))) / 2592000.0))
+    )::double precision AS score
+  FROM search.documents d
+  WHERE d.eligible
+    AND (NOT @hide_sensitive::bool OR NOT d.is_sensitive)
+    AND (sqlc.narg('tag')::text IS NULL OR sqlc.narg('tag') = ANY(d.tags))
+    AND (sqlc.narg('category')::text IS NULL OR d.category = sqlc.narg('category'))
+    AND (sqlc.narg('language')::text IS NULL OR d.language = sqlc.narg('language'))
+    AND (sqlc.narg('license')::text IS NULL OR d.license = sqlc.narg('license'))
+    AND d.video_id IN (
+      (SELECT n.video_id FROM (
+        SELECT e.video_id, e.tsv, e.published_at FROM search.documents e
+        WHERE e.eligible
+        ORDER BY e.published_at DESC NULLS LAST, e.video_id
+        LIMIT @newest::int
+      ) n
+       WHERE n.tsv @@ websearch_to_tsquery('simple', @query::text)
+       ORDER BY n.published_at DESC NULLS LAST, n.video_id
+       LIMIT @each::int)
+      UNION
+      (SELECT v.video_id FROM search.popular_documents p
+       JOIN search.documents v ON v.video_id = p.video_id
+       WHERE v.tsv @@ websearch_to_tsquery('simple', @query::text)
+       ORDER BY p.position
+       LIMIT @each::int)
+      UNION
+      (SELECT t.video_id FROM search.documents t
+       WHERE t.eligible AND lower(t.title) = @query::text AND t.tsv @@ websearch_to_tsquery('simple', @query::text)
+       ORDER BY t.published_at DESC NULLS LAST, t.video_id
+       LIMIT 1000)
+    )
+  OFFSET 0
+) h
+WHERE EXISTS (SELECT 1 FROM search.popular_documents)
+ORDER BY h.score DESC, h.published_at DESC NULLS LAST, h.video_id
+LIMIT @lim::int OFFSET @off::int;

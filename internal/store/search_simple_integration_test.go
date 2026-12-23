@@ -44,17 +44,15 @@ WHERE d.eligible
   AND ($6::text IS NULL OR d.license = $6)
 ORDER BY score DESC, d.published_at DESC NULLS LAST, d.video_id`
 
-func TestIntegrationSearchSimpleMatchesTheSingleOrStatement(t *testing.T) {
-	env := newTestEnv(t)
-	ctx := context.Background()
-
+func seedSearchable(t *testing.T, env *testEnv) {
+	t.Helper()
 	// Every title with every channel and tag set, so documents match in one,
 	// several, or all of the ways, and scores tie. The titles sit on both sides
 	// of the similarity threshold for short queries; "aaaaaaaaaaaaaaaa" is long
 	// with few trigrams; "su.abcdef" is exactly at the threshold for "su", as a host
 	// name full-text does not split. "!!" and "-sunset" are found only as a tag or
 	// channel, never as words. The other tags are ones a text cast could mangle.
-	if _, err := env.store.Pool.Exec(ctx, `INSERT INTO search.documents
+	if _, err := env.store.Pool.Exec(context.Background(), `INSERT INTO search.documents
 		(video_id, title, channel_name, tags, eligible, is_sensitive, category, language, license, views, published_at, source_updated_at)
 		SELECT md5(t.n || '/' || c.n || '/' || g.n)::uuid, t.title, c.name, g.tags,
 		       (t.n + c.n + g.n) % 11 <> 0, (t.n + g.n) % 5 = 0,
@@ -70,6 +68,12 @@ func TestIntegrationSearchSimpleMatchesTheSingleOrStatement(t *testing.T) {
 		             (4, ARRAY['sunset launch', 'C++', 'Éclair', NULL]), (5, ARRAY['!!', '-sunset'])) g(n, tags)`); err != nil {
 		t.Fatalf("insert documents: %v", err)
 	}
+}
+
+func TestIntegrationSearchSimpleMatchesTheSingleOrStatement(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	seedSearchable(t, env)
 
 	str := func(s string) *string { return &s }
 	filters := []sqlcgen.SearchSimpleParams{
