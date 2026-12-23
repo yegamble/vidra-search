@@ -65,12 +65,43 @@ WHERE d.eligible
   AND d.video_id = ANY(@ids::uuid[]);
 
 -- name: HomeRecent :many
--- Freshest eligible videos, same-language preferred first.
-SELECT d.video_id, d.channel_id
-FROM search.documents d
-WHERE d.eligible
-  AND (NOT @hide_sensitive::bool OR NOT d.is_sensitive)
-  AND (@exclude::uuid[] IS NULL OR d.video_id <> ALL(@exclude::uuid[]))
-ORDER BY (sqlc.narg('language')::text IS NOT NULL AND d.language = sqlc.narg('language')) DESC,
-         d.published_at DESC NULLS LAST, d.video_id
+-- Freshest eligible videos. With a language: documents with no language, then
+-- that language, then the rest, newest first inside each. (No language sorts
+-- first because the comparison is NULL there and DESC puts NULL first.)
+--
+-- Each group is its own index-ordered read (0022). The rest is read only when
+-- the first two did not fill the page: on a catalogue that is nearly all one
+-- language, looking for other languages would walk the whole index.
+WITH preferred AS MATERIALIZED (
+    (SELECT 0 AS grp, d.video_id, d.channel_id, d.published_at
+     FROM search.documents d
+     WHERE d.eligible
+       AND (NOT @hide_sensitive::bool OR NOT d.is_sensitive)
+       AND (@exclude::uuid[] IS NULL OR d.video_id <> ALL(@exclude::uuid[]))
+       AND sqlc.narg('language')::text IS NOT NULL AND d.language IS NULL
+     ORDER BY d.published_at DESC NULLS LAST, d.video_id
+     LIMIT @lim::int)
+    UNION ALL
+    (SELECT 1 AS grp, d.video_id, d.channel_id, d.published_at
+     FROM search.documents d
+     WHERE d.eligible
+       AND (NOT @hide_sensitive::bool OR NOT d.is_sensitive)
+       AND (@exclude::uuid[] IS NULL OR d.video_id <> ALL(@exclude::uuid[]))
+       AND d.language = sqlc.narg('language')::text
+     ORDER BY d.published_at DESC NULLS LAST, d.video_id
+     LIMIT @lim::int)
+), rest AS (
+    SELECT 2 AS grp, d.video_id, d.channel_id, d.published_at
+    FROM search.documents d
+    WHERE d.eligible
+      AND (NOT @hide_sensitive::bool OR NOT d.is_sensitive)
+      AND (@exclude::uuid[] IS NULL OR d.video_id <> ALL(@exclude::uuid[]))
+      AND (sqlc.narg('language')::text IS NULL OR d.language <> sqlc.narg('language')::text)
+      AND (SELECT count(*) FROM preferred) < @lim::int
+    ORDER BY d.published_at DESC NULLS LAST, d.video_id
+    LIMIT @lim::int
+)
+SELECT r.video_id, r.channel_id
+FROM (SELECT * FROM preferred UNION ALL SELECT * FROM rest) r
+ORDER BY r.grp, r.published_at DESC NULLS LAST, r.video_id
 LIMIT @lim::int;
