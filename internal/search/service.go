@@ -12,6 +12,7 @@ package search
 import (
 	"context"
 	"log/slog"
+	"sync"
 
 	"github.com/google/uuid"
 
@@ -102,6 +103,9 @@ const (
 	commonEach = 5_000
 	// commonMinPool is the fewest matches worth ranking instead of all.
 	commonMinPool = 1_000
+	// commonRemembered is how many common queries are remembered before starting
+	// over.
+	commonRemembered = 1_000
 )
 
 // Hit is one ranked result: a video id and its score.
@@ -160,6 +164,41 @@ type Service struct {
 	exp     Experimenter
 	session SessionVideoReader
 	logger  *slog.Logger
+
+	common commonQueries
+}
+
+// commonQuery is what decides whether a query's words are common.
+type commonQuery struct {
+	query, tag, category, language, license string
+	hideSensitive                           bool
+}
+
+// commonQueries remembers queries whose words were common when last searched.
+// It is only a hint about what to start early; every search still counts.
+type commonQueries struct {
+	mu   sync.Mutex
+	seen map[commonQuery]struct{}
+}
+
+func (c *commonQueries) has(query commonQuery) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, ok := c.seen[query]
+	return ok
+}
+
+func (c *commonQueries) set(query commonQuery, common bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !common {
+		delete(c.seen, query)
+		return
+	}
+	if c.seen == nil || len(c.seen) >= commonRemembered {
+		c.seen = map[commonQuery]struct{}{}
+	}
+	c.seen[query] = struct{}{}
 }
 
 // NewService builds the search service. ranker, exp, and session may be nil:
@@ -248,20 +287,42 @@ func (s *Service) searchSimple(ctx context.Context, req Request, normalized stri
 // query is not that common, or when too few of those match to stand in for the
 // rest; the caller then ranks every match.
 func (s *Service) searchCommon(ctx context.Context, req Request, p sqlcgen.SearchSimpleParams, limit int) (resp Response, ok bool, err error) {
-	matches, err := s.q.CountWordMatches(ctx, sqlcgen.CountWordMatchesParams{
-		Query: p.Query, HideSensitive: p.HideSensitive, Tag: p.Tag, Category: p.Category,
-		Language: p.Language, License: p.License, Ceiling: CommonMatches,
-	})
-	if err != nil || matches < CommonMatches {
-		return Response{}, false, err
-	}
 	params := sqlcgen.SearchCommonParams{
 		Query: p.Query, HideSensitive: p.HideSensitive, Tag: p.Tag, Category: p.Category,
 		Language: p.Language, License: p.License, Newest: commonNewest, Each: commonEach, Off: p.Off, Lim: p.Lim,
 	}
-	rows, err := s.q.SearchCommon(ctx, params)
+	// A query that was common last time is ranked while its words are counted.
+	var (
+		rows    []sqlcgen.SearchCommonRow
+		rankErr error
+		started sync.WaitGroup
+	)
+	key := commonQuery{p.Query, req.Tag, req.Category, req.Language, req.License, req.HideSensitive}
+	early := s.common.has(key)
+	if early {
+		started.Add(1)
+		go func() {
+			defer started.Done()
+			rows, rankErr = s.q.SearchCommon(ctx, params)
+		}()
+	}
+	matches, err := s.q.CountWordMatches(ctx, sqlcgen.CountWordMatchesParams{
+		Query: p.Query, HideSensitive: p.HideSensitive, Tag: p.Tag, Category: p.Category,
+		Language: p.Language, License: p.License, Ceiling: CommonMatches,
+	})
+	started.Wait()
 	if err != nil {
 		return Response{}, false, err
+	}
+	s.common.set(key, matches >= CommonMatches)
+	if matches < CommonMatches {
+		return Response{}, false, nil
+	}
+	if !early {
+		rows, rankErr = s.q.SearchCommon(ctx, params)
+	}
+	if rankErr != nil {
+		return Response{}, false, rankErr
 	}
 	// A page past the end has no row to carry the pool size. It has to be known:
 	// every page of a search must make the same choice below.
