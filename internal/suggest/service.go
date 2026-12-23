@@ -41,6 +41,8 @@ type Querier interface {
 	SuggestTitlePrefix(ctx context.Context, arg sqlcgen.SuggestTitlePrefixParams) ([]sqlcgen.SuggestTitlePrefixRow, error)
 	SuggestChannelPrefix(ctx context.Context, arg sqlcgen.SuggestChannelPrefixParams) ([]sqlcgen.SuggestChannelPrefixRow, error)
 	SuggestTagPrefix(ctx context.Context, arg sqlcgen.SuggestTagPrefixParams) ([]sqlcgen.SuggestTagPrefixRow, error)
+	TagCountsReady(ctx context.Context) (bool, error)
+	SuggestCountedTagPrefix(ctx context.Context, arg sqlcgen.SuggestCountedTagPrefixParams) ([]sqlcgen.SuggestCountedTagPrefixRow, error)
 	SuggestTitleFuzzy(ctx context.Context, arg sqlcgen.SuggestTitleFuzzyParams) ([]sqlcgen.SuggestTitleFuzzyRow, error)
 	SuggestUserHistoryPrefix(ctx context.Context, arg sqlcgen.SuggestUserHistoryPrefixParams) ([]sqlcgen.SuggestUserHistoryPrefixRow, error)
 }
@@ -248,9 +250,7 @@ func (s *Service) candidates(ctx context.Context, normalized string, req Request
 		})
 	}
 
-	tags, err := s.q.SuggestTagPrefix(ctx, sqlcgen.SuggestTagPrefixParams{
-		HideSensitive: req.HideSensitive, Prefix: like, Lim: streamLimit,
-	})
+	tags, err := s.tags(ctx, normalized, req.HideSensitive)
 	if err != nil {
 		return nil, err
 	}
@@ -340,6 +340,31 @@ func (s *Service) candidates(ctx context.Context, normalized string, req Request
 		}
 	}
 	return cands, nil
+}
+
+// tags reads the tag stream from the stored counts (at most a few minutes old)
+// once they exist, and counts live until then and on a small catalogue.
+func (s *Service) tags(ctx context.Context, normalized string, hideSensitive bool) ([]sqlcgen.SuggestTagPrefixRow, error) {
+	ready, err := s.q.TagCountsReady(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !ready {
+		return s.q.SuggestTagPrefix(ctx, sqlcgen.SuggestTagPrefixParams{
+			HideSensitive: hideSensitive, Prefix: likePrefix(normalized), Lim: streamLimit,
+		})
+	}
+	counted, err := s.q.SuggestCountedTagPrefix(ctx, sqlcgen.SuggestCountedTagPrefixParams{
+		HideSensitive: hideSensitive, Prefix: normalized, Lim: streamLimit,
+	})
+	if err != nil {
+		return nil, err
+	}
+	rows := make([]sqlcgen.SuggestTagPrefixRow, len(counted))
+	for i, r := range counted {
+		rows[i] = sqlcgen.SuggestTagPrefixRow(r)
+	}
+	return rows, nil
 }
 
 // likePrefix escapes LIKE metacharacters in the normalized prefix and appends

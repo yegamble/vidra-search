@@ -147,6 +147,10 @@ are idempotent.
   (per language) and most-viewed orders, once more than 10,000 videos are
   eligible. Those two orders can then be about five minutes old. A takedown is
   not: eligibility and sensitivity are checked on every request.
+- `tag_counts` (5m) — stores how many eligible videos carry each tag, which
+  orders the tag suggestions, once more than 10,000 videos are eligible. The
+  counts can then be about five minutes old; a tag whose videos were all taken
+  down is dropped at once.
 - `suggestible_reeval` (24h) — recomputes `query_aggregates.suggestible` AND the
   popularity counters (`total_count`, `decayed_freq`, `first_seen`, `last_seen`)
   for EVERY row against the surviving `query_log`, not just rows with new
