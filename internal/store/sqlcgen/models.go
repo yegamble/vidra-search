@@ -128,6 +128,15 @@ type SearchExperiment struct {
 	CreatedAt   time.Time `json:"created_at"`
 }
 
+type SearchHomeRanking struct {
+	List        string             `json:"list"`
+	Language    *string            `json:"language"`
+	IsSensitive bool               `json:"is_sensitive"`
+	Score       float64            `json:"score"`
+	Tiebreak    pgtype.Timestamptz `json:"tiebreak"`
+	VideoID     uuid.UUID          `json:"video_id"`
+}
+
 type SearchItemNeighbor struct {
 	VideoID      uuid.UUID `json:"video_id"`
 	NeighborID   uuid.UUID `json:"neighbor_id"`

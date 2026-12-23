@@ -154,7 +154,7 @@ func (s *Service) relatedAdvanced(ctx context.Context, req RelatedRequest) (Resp
 	s.addSessionCoWatch(ctx, cs, req.SessionID, limit)
 
 	// 4. Popular fill so a cold seed still yields a feed.
-	pop, err := s.q.PopularEligible(ctx, sqlcgen.PopularEligibleParams{
+	pop, err := s.popular(ctx, sqlcgen.PopularEligibleParams{
 		HideSensitive: req.HideSensitive, Exclude: []uuid.UUID{req.VideoID}, Lim: int32(limit),
 	})
 	if err != nil {
@@ -219,7 +219,7 @@ func (s *Service) homeAdvanced(ctx context.Context, req HomeRequest) (Response, 
 	for _, r := range recent {
 		cs.add(r.VideoID, r.ChannelID, 0.5, ReasonFresh, prioFresh)
 	}
-	pop, err := s.q.PopularEligible(ctx, sqlcgen.PopularEligibleParams{HideSensitive: req.HideSensitive, Lim: fetch})
+	pop, err := s.popular(ctx, sqlcgen.PopularEligibleParams{HideSensitive: req.HideSensitive, Lim: fetch})
 	if err != nil {
 		return Response{}, err
 	}
@@ -255,7 +255,7 @@ func (s *Service) homeTrendingCandidates(ctx context.Context, hideSensitive bool
 		}
 		return out
 	}
-	rows, err := s.q.HomeTrending(ctx, sqlcgen.HomeTrendingParams{
+	rows, err := s.homeTrending(ctx, sqlcgen.HomeTrendingParams{
 		HideSensitive: hideSensitive, Language: pgconv.OptStr(lang), Lim: fetch,
 	})
 	if err != nil {
