@@ -195,32 +195,56 @@ func (q *Queries) RecentlyWatchedVideos(ctx context.Context, arg RecentlyWatched
 
 const searchAdvancedRecall = `-- name: SearchAdvancedRecall :many
 
-WITH q AS (
-    SELECT websearch_to_tsquery('simple', $1::text) AS tsq
-),
-recall AS (
-    SELECT d.video_id
-    FROM search.documents d, q
+WITH top AS MATERIALIZED (
+  SELECT h.video_id, h.ts_rank FROM (
+    SELECT d.video_id, d.views, ts_rank_cd(d.tsv, websearch_to_tsquery('simple', $1::text))::double precision AS ts_rank
+    FROM (
+      SELECT m.video_id, m.kind, m.channel_id, m.channel_handle, m.channel_name, m.owner_id, m.title, m.description, m.tags, m.category, m.language, m.duration_seconds, m.is_sensitive, m.eligible, m.suppressed_reason, m.views, m.likes, m.published_at, m.source_updated_at, m.indexed_at, m.reconcile_run_id, m.tsv, m.license FROM search.documents m
+      WHERE m.tsv @@ websearch_to_tsquery('simple', $1::text)
+      UNION ALL
+      SELECT m.video_id, m.kind, m.channel_id, m.channel_handle, m.channel_name, m.owner_id, m.title, m.description, m.tags, m.category, m.language, m.duration_seconds, m.is_sensitive, m.eligible, m.suppressed_reason, m.views, m.likes, m.published_at, m.source_updated_at, m.indexed_at, m.reconcile_run_id, m.tsv, m.license FROM search.documents m
+      WHERE cardinality(show_trgm($1::text)) <= 4
+        AND cardinality(show_trgm(lower(m.title))) <= ceil(cardinality(show_trgm($1::text)) / show_limit())::int
+        AND similarity(lower(m.title), $1::text) >= show_limit()
+        AND NOT m.tsv @@ websearch_to_tsquery('simple', $1::text)
+      UNION ALL
+      SELECT m.video_id, m.kind, m.channel_id, m.channel_handle, m.channel_name, m.owner_id, m.title, m.description, m.tags, m.category, m.language, m.duration_seconds, m.is_sensitive, m.eligible, m.suppressed_reason, m.views, m.likes, m.published_at, m.source_updated_at, m.indexed_at, m.reconcile_run_id, m.tsv, m.license FROM search.documents m
+      WHERE cardinality(show_trgm($1::text)) > 4
+        AND lower(m.title) % $1::text
+        AND NOT m.tsv @@ websearch_to_tsquery('simple', $1::text)
+      UNION ALL
+      SELECT m.video_id, m.kind, m.channel_id, m.channel_handle, m.channel_name, m.owner_id, m.title, m.description, m.tags, m.category, m.language, m.duration_seconds, m.is_sensitive, m.eligible, m.suppressed_reason, m.views, m.likes, m.published_at, m.source_updated_at, m.indexed_at, m.reconcile_run_id, m.tsv, m.license FROM search.documents m
+      WHERE ($1::text !~ '^[[:alnum:] ]+$' OR $1::text ~ '(^| )or( |$)')
+        AND m.tags @> ARRAY[$1::text]
+        AND NOT m.tsv @@ websearch_to_tsquery('simple', $1::text)
+        AND NOT lower(m.title) % $1::text
+      UNION ALL
+      SELECT m.video_id, m.kind, m.channel_id, m.channel_handle, m.channel_name, m.owner_id, m.title, m.description, m.tags, m.category, m.language, m.duration_seconds, m.is_sensitive, m.eligible, m.suppressed_reason, m.views, m.likes, m.published_at, m.source_updated_at, m.indexed_at, m.reconcile_run_id, m.tsv, m.license FROM search.documents m
+      WHERE lower(m.channel_name) = $1::text
+        AND NOT m.tsv @@ websearch_to_tsquery('simple', $1::text)
+        AND NOT lower(m.title) % $1::text
+        AND NOT m.tags @> ARRAY[$1::text]
+      UNION ALL
+      SELECT m.video_id, m.kind, m.channel_id, m.channel_handle, m.channel_name, m.owner_id, m.title, m.description, m.tags, m.category, m.language, m.duration_seconds, m.is_sensitive, m.eligible, m.suppressed_reason, m.views, m.likes, m.published_at, m.source_updated_at, m.indexed_at, m.reconcile_run_id, m.tsv, m.license FROM search.query_video_engagement e JOIN search.documents m ON m.video_id = e.video_id
+      WHERE e.normalized_query = $1::text AND e.clicks > 0
+        AND NOT m.tsv @@ websearch_to_tsquery('simple', $1::text)
+        AND NOT lower(m.title) % $1::text
+        AND NOT m.tags @> ARRAY[$1::text]
+        AND lower(m.channel_name) IS DISTINCT FROM $1::text
+    ) d
     WHERE d.eligible
-      AND (NOT $7::bool OR NOT d.is_sensitive)
-      AND (
-            d.tsv @@ q.tsq
-         OR lower(d.title) % $1::text
-         OR d.tags @> ARRAY[$1::text]
-         OR lower(d.channel_name) = $1::text
-          )
-    UNION
-    SELECT qve.video_id
-    FROM search.query_video_engagement qve
-    JOIN search.documents d ON d.video_id = qve.video_id
-    WHERE qve.normalized_query = $1::text
-      AND qve.clicks > 0
-      AND d.eligible
-      AND (NOT $7::bool OR NOT d.is_sensitive)
+      AND (NOT $2::bool OR NOT d.is_sensitive)
+      AND ($3::text IS NULL OR $3 = ANY(d.tags))
+      AND ($4::text IS NULL OR d.category = $4)
+      AND ($5::text IS NULL OR d.language = $5)
+      AND ($6::text IS NULL OR d.license = $6)
+    OFFSET 0
+  ) h
+  ORDER BY h.ts_rank DESC, h.views DESC, h.video_id
+  LIMIT $7::int
 )
 SELECT d.video_id, d.channel_id, d.language, d.category, d.tags,
-       d.views, d.published_at, d.source_updated_at,
-       ts_rank_cd(d.tsv, q.tsq)::double precision AS ts_rank,
+       d.views, d.published_at, d.source_updated_at, t.ts_rank,
        COALESCE(similarity(lower(d.title), $1::text), 0)::double precision AS trgm_sim,
        ( (CASE WHEN lower(d.title) = $1::text THEN 1.0 ELSE 0.0 END)
        + (CASE WHEN lower(coalesce(d.channel_name, '')) = $1::text THEN 0.5 ELSE 0.0 END)
@@ -229,27 +253,21 @@ SELECT d.video_id, d.channel_id, d.language, d.category, d.tags,
        COALESCE(qve.impressions, 0)::bigint AS impressions,
        COALESCE(qve.clicks, 0)::bigint AS clicks,
        COALESCE(qve.meaningful_watches, 0)::bigint AS meaningful_watches
-FROM search.documents d
-CROSS JOIN q
-JOIN recall r ON r.video_id = d.video_id
+FROM top t
+JOIN search.documents d ON d.video_id = t.video_id
 LEFT JOIN search.query_video_engagement qve
        ON qve.normalized_query = $1::text AND qve.video_id = d.video_id
-WHERE ($2::text IS NULL OR $2 = ANY(d.tags))
-  AND ($3::text IS NULL OR d.category = $3)
-  AND ($4::text IS NULL OR d.language = $4)
-  AND ($5::text IS NULL OR d.license = $5)
-ORDER BY ts_rank DESC, d.views DESC, d.video_id
-LIMIT $6::int
+ORDER BY t.ts_rank DESC, d.views DESC, d.video_id
 `
 
 type SearchAdvancedRecallParams struct {
 	Query         string  `json:"query"`
+	HideSensitive bool    `json:"hide_sensitive"`
 	Tag           *string `json:"tag"`
 	Category      *string `json:"category"`
 	Language      *string `json:"language"`
 	License       *string `json:"license"`
 	Lim           int32   `json:"lim"`
-	HideSensitive bool    `json:"hide_sensitive"`
 }
 
 type SearchAdvancedRecallRow struct {
@@ -278,15 +296,20 @@ type SearchAdvancedRecallRow struct {
 // text-match components and the per-(query,video) engagement counters (LEFT
 // JOINed) so stage-2 computes text_score + smoothed CTR + meaningful-watch-rate in
 // Go. Ordered by text relevance then views so the cap keeps the most relevant.
+//
+// `top` picks the rows from the order alone; the other columns are worked out only
+// for those it kept. Its branches are SearchSimple's, plus the clicked videos, and
+// must stay disjoint for the same reason: each excludes the ones before it, or a
+// document would come back twice. SearchSimple explains the branches and OFFSET 0.
 func (q *Queries) SearchAdvancedRecall(ctx context.Context, arg SearchAdvancedRecallParams) ([]SearchAdvancedRecallRow, error) {
 	rows, err := q.db.Query(ctx, searchAdvancedRecall,
 		arg.Query,
+		arg.HideSensitive,
 		arg.Tag,
 		arg.Category,
 		arg.Language,
 		arg.License,
 		arg.Lim,
-		arg.HideSensitive,
 	)
 	if err != nil {
 		return nil, err

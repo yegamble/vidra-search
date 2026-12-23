@@ -9,32 +9,61 @@
 -- text-match components and the per-(query,video) engagement counters (LEFT
 -- JOINed) so stage-2 computes text_score + smoothed CTR + meaningful-watch-rate in
 -- Go. Ordered by text relevance then views so the cap keeps the most relevant.
-WITH q AS (
-    SELECT websearch_to_tsquery('simple', @query::text) AS tsq
-),
-recall AS (
-    SELECT d.video_id
-    FROM search.documents d, q
+--
+-- `top` picks the rows from the order alone; the other columns are worked out only
+-- for those it kept. Its branches are SearchSimple's, plus the clicked videos, and
+-- must stay disjoint for the same reason: each excludes the ones before it, or a
+-- document would come back twice. SearchSimple explains the branches and OFFSET 0.
+WITH top AS MATERIALIZED (
+  SELECT h.video_id, h.ts_rank FROM (
+    SELECT d.video_id, d.views, ts_rank_cd(d.tsv, websearch_to_tsquery('simple', @query::text))::double precision AS ts_rank
+    FROM (
+      SELECT m.* FROM search.documents m
+      WHERE m.tsv @@ websearch_to_tsquery('simple', @query::text)
+      UNION ALL
+      SELECT m.* FROM search.documents m
+      WHERE cardinality(show_trgm(@query::text)) <= 4
+        AND cardinality(show_trgm(lower(m.title))) <= ceil(cardinality(show_trgm(@query::text)) / show_limit())::int
+        AND similarity(lower(m.title), @query::text) >= show_limit()
+        AND NOT m.tsv @@ websearch_to_tsquery('simple', @query::text)
+      UNION ALL
+      SELECT m.* FROM search.documents m
+      WHERE cardinality(show_trgm(@query::text)) > 4
+        AND lower(m.title) % @query::text
+        AND NOT m.tsv @@ websearch_to_tsquery('simple', @query::text)
+      UNION ALL
+      SELECT m.* FROM search.documents m
+      WHERE (@query::text !~ '^[[:alnum:] ]+$' OR @query::text ~ '(^| )or( |$)')
+        AND m.tags @> ARRAY[@query::text]
+        AND NOT m.tsv @@ websearch_to_tsquery('simple', @query::text)
+        AND NOT lower(m.title) % @query::text
+      UNION ALL
+      SELECT m.* FROM search.documents m
+      WHERE lower(m.channel_name) = @query::text
+        AND NOT m.tsv @@ websearch_to_tsquery('simple', @query::text)
+        AND NOT lower(m.title) % @query::text
+        AND NOT m.tags @> ARRAY[@query::text]
+      UNION ALL
+      SELECT m.* FROM search.query_video_engagement e JOIN search.documents m ON m.video_id = e.video_id
+      WHERE e.normalized_query = @query::text AND e.clicks > 0
+        AND NOT m.tsv @@ websearch_to_tsquery('simple', @query::text)
+        AND NOT lower(m.title) % @query::text
+        AND NOT m.tags @> ARRAY[@query::text]
+        AND lower(m.channel_name) IS DISTINCT FROM @query::text
+    ) d
     WHERE d.eligible
       AND (NOT @hide_sensitive::bool OR NOT d.is_sensitive)
-      AND (
-            d.tsv @@ q.tsq
-         OR lower(d.title) % @query::text
-         OR d.tags @> ARRAY[@query::text]
-         OR lower(d.channel_name) = @query::text
-          )
-    UNION
-    SELECT qve.video_id
-    FROM search.query_video_engagement qve
-    JOIN search.documents d ON d.video_id = qve.video_id
-    WHERE qve.normalized_query = @query::text
-      AND qve.clicks > 0
-      AND d.eligible
-      AND (NOT @hide_sensitive::bool OR NOT d.is_sensitive)
+      AND (sqlc.narg('tag')::text IS NULL OR sqlc.narg('tag') = ANY(d.tags))
+      AND (sqlc.narg('category')::text IS NULL OR d.category = sqlc.narg('category'))
+      AND (sqlc.narg('language')::text IS NULL OR d.language = sqlc.narg('language'))
+      AND (sqlc.narg('license')::text IS NULL OR d.license = sqlc.narg('license'))
+    OFFSET 0
+  ) h
+  ORDER BY h.ts_rank DESC, h.views DESC, h.video_id
+  LIMIT @lim::int
 )
 SELECT d.video_id, d.channel_id, d.language, d.category, d.tags,
-       d.views, d.published_at, d.source_updated_at,
-       ts_rank_cd(d.tsv, q.tsq)::double precision AS ts_rank,
+       d.views, d.published_at, d.source_updated_at, t.ts_rank,
        COALESCE(similarity(lower(d.title), @query::text), 0)::double precision AS trgm_sim,
        ( (CASE WHEN lower(d.title) = @query::text THEN 1.0 ELSE 0.0 END)
        + (CASE WHEN lower(coalesce(d.channel_name, '')) = @query::text THEN 0.5 ELSE 0.0 END)
@@ -43,17 +72,11 @@ SELECT d.video_id, d.channel_id, d.language, d.category, d.tags,
        COALESCE(qve.impressions, 0)::bigint AS impressions,
        COALESCE(qve.clicks, 0)::bigint AS clicks,
        COALESCE(qve.meaningful_watches, 0)::bigint AS meaningful_watches
-FROM search.documents d
-CROSS JOIN q
-JOIN recall r ON r.video_id = d.video_id
+FROM top t
+JOIN search.documents d ON d.video_id = t.video_id
 LEFT JOIN search.query_video_engagement qve
        ON qve.normalized_query = @query::text AND qve.video_id = d.video_id
-WHERE (sqlc.narg('tag')::text IS NULL OR sqlc.narg('tag') = ANY(d.tags))
-  AND (sqlc.narg('category')::text IS NULL OR d.category = sqlc.narg('category'))
-  AND (sqlc.narg('language')::text IS NULL OR d.language = sqlc.narg('language'))
-  AND (sqlc.narg('license')::text IS NULL OR d.license = sqlc.narg('license'))
-ORDER BY ts_rank DESC, d.views DESC, d.video_id
-LIMIT @lim::int;
+ORDER BY t.ts_rank DESC, d.views DESC, d.video_id;
 
 -- name: NeighborAffinity :many
 -- Per-candidate personal affinity: for each candidate that neighbors a video the
