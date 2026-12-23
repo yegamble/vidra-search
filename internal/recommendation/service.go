@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"slices"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -227,7 +228,7 @@ func (s *Service) relatedSimple(ctx context.Context, videoID uuid.UUID, limit in
 	// 2. Tag/category/language overlap.
 	if !comp.full() {
 		rows, err := s.q.RelatedByOverlap(ctx, sqlcgen.RelatedByOverlapParams{
-			Category: seed.Category, Language: seed.Language, Tags: nonNil(seed.Tags),
+			Category: seed.Category, Language: seed.Language, Tags: distinct(seed.Tags),
 			HideSensitive: hideSensitive, VideoID: videoID, Lim: int32(limit * 3),
 		})
 		if err != nil {
@@ -428,9 +429,9 @@ func (c *composer) items() []Item {
 	return out
 }
 
-func nonNil(s []string) []string {
-	if s == nil {
-		return []string{}
-	}
-	return s
+// distinct returns s without duplicates, never nil.
+func distinct(s []string) []string {
+	out := append([]string{}, s...)
+	slices.Sort(out)
+	return slices.Compact(out)
 }

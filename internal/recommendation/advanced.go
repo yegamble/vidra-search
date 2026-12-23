@@ -140,7 +140,7 @@ func (s *Service) relatedAdvanced(ctx context.Context, req RelatedRequest) (Resp
 		}
 	}
 	overlap, err := s.q.RelatedByOverlap(ctx, sqlcgen.RelatedByOverlapParams{
-		Category: seed.Category, Language: seed.Language, Tags: nonNil(seed.Tags),
+		Category: seed.Category, Language: seed.Language, Tags: distinct(seed.Tags),
 		HideSensitive: req.HideSensitive, VideoID: req.VideoID, Lim: int32(limit * 3),
 	})
 	if err != nil {
