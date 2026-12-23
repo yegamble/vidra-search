@@ -143,6 +143,10 @@ are idempotent.
   projections.
 - `reconcile_guard` (10m) — warns + sets the reconcile-age gauge when no
   `reconcile.end` receipt has arrived within `~48h`. It does not verify completeness.
+- `home_rankings` (5m) — stores the first 500 videos of the home feed's trending
+  (per language) and most-viewed orders, once more than 10,000 videos are
+  eligible. Those two orders can then be about five minutes old. A takedown is
+  not: eligibility and sensitivity are checked on every request.
 - `suggestible_reeval` (24h) — recomputes `query_aggregates.suggestible` AND the
   popularity counters (`total_count`, `decayed_freq`, `first_seen`, `last_seen`)
   for EVERY row against the surviving `query_log`, not just rows with new

@@ -58,6 +58,8 @@ type Querier interface {
 	RelatedByOverlap(ctx context.Context, arg sqlcgen.RelatedByOverlapParams) ([]sqlcgen.RelatedByOverlapRow, error)
 	PopularEligible(ctx context.Context, arg sqlcgen.PopularEligibleParams) ([]sqlcgen.PopularEligibleRow, error)
 	HomeTrending(ctx context.Context, arg sqlcgen.HomeTrendingParams) ([]sqlcgen.HomeTrendingRow, error)
+	RankedPopular(ctx context.Context, arg sqlcgen.RankedPopularParams) ([]sqlcgen.RankedPopularRow, error)
+	RankedTrending(ctx context.Context, arg sqlcgen.RankedTrendingParams) ([]sqlcgen.RankedTrendingRow, error)
 	HomeRecent(ctx context.Context, arg sqlcgen.HomeRecentParams) ([]sqlcgen.HomeRecentRow, error)
 	ListEligibleByIDs(ctx context.Context, arg sqlcgen.ListEligibleByIDsParams) ([]sqlcgen.ListEligibleByIDsRow, error)
 	// Advanced (§1.8).
@@ -238,7 +240,7 @@ func (s *Service) relatedSimple(ctx context.Context, videoID uuid.UUID, limit in
 
 	// 3. Popular fill.
 	if !comp.full() {
-		rows, err := s.q.PopularEligible(ctx, sqlcgen.PopularEligibleParams{
+		rows, err := s.popular(ctx, sqlcgen.PopularEligibleParams{
 			HideSensitive: hideSensitive, Exclude: comp.excluded(), Lim: int32(limit),
 		})
 		if err != nil {
@@ -266,7 +268,7 @@ func (s *Service) homeSimple(ctx context.Context, limit int, hideSensitive bool,
 	// empty or unavailable (§1.8 home, W2 upgrade).
 	trendingCands := s.redisTrendingCandidates(ctx, hideSensitive)
 	if trendingCands == nil {
-		rows, err := s.q.HomeTrending(ctx, sqlcgen.HomeTrendingParams{
+		rows, err := s.homeTrending(ctx, sqlcgen.HomeTrendingParams{
 			HideSensitive: hideSensitive, Exclude: nil, Language: language, Lim: fetch,
 		})
 		if err != nil {
@@ -284,7 +286,7 @@ func (s *Service) homeSimple(ctx context.Context, limit int, hideSensitive bool,
 	if err != nil {
 		return Response{}, err
 	}
-	popular, err := s.q.PopularEligible(ctx, sqlcgen.PopularEligibleParams{
+	popular, err := s.popular(ctx, sqlcgen.PopularEligibleParams{
 		HideSensitive: hideSensitive, Exclude: nil, Lim: fetch,
 	})
 	if err != nil {

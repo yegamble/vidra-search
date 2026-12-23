@@ -147,6 +147,10 @@ func serve() error {
 		_, err := st.PruneCatalogSnapshots(ctx)
 		return err
 	}})
+	runner.AddJob(worker.PeriodicJob{Name: "home_rankings", Interval: 5 * time.Minute, Run: func(ctx context.Context) error {
+		_, err := st.RefreshHomeRankings(ctx, store.HomeRankingMinDocuments, store.HomeRankingDepth)
+		return err
+	}})
 
 	// One-shot job mode (e.g. `make shadow-eval`): run the named job once and exit.
 	if cfg.RunJob != "" {
