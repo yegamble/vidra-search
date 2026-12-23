@@ -230,6 +230,85 @@ func (q *Queries) PopularEligible(ctx context.Context, arg PopularEligibleParams
 	return items, nil
 }
 
+const relatedByCloseOverlap = `-- name: RelatedByCloseOverlap :many
+SELECT c.video_id, c.channel_id, c.overlap
+FROM (
+    SELECT m.video_id, m.channel_id, m.views, m.published_at,
+        (2 + (SELECT count(*) FROM unnest($1::text[]) AS t WHERE t = ANY(m.tags)))::int AS overlap
+    FROM search.documents m
+    WHERE m.eligible
+      AND (NOT $2::bool OR NOT m.is_sensitive)
+      AND m.video_id <> $3
+      AND m.category = $4 AND m.language = $5
+      AND m.tags && $1::text[]
+    UNION ALL
+    SELECT m.video_id, m.channel_id, m.views, m.published_at,
+        ( (CASE WHEN m.category IS NOT NULL AND m.category = $4 THEN 1 ELSE 0 END)
+        + (CASE WHEN m.language IS NOT NULL AND m.language = $5 THEN 1 ELSE 0 END)
+        + (SELECT count(*) FROM unnest($1::text[]) AS t WHERE t = ANY(m.tags))
+        )::int AS overlap
+    FROM unnest($1::text[]) AS a
+    JOIN unnest($1::text[]) AS b ON a < b
+    JOIN search.documents m ON m.tags @> ARRAY[a, b]
+    WHERE m.eligible
+      AND (NOT $2::bool OR NOT m.is_sensitive)
+      AND m.video_id <> $3
+      AND (m.category = $4 AND m.language = $5) IS NOT TRUE
+      AND NOT EXISTS (SELECT 1 FROM unnest($1::text[]) AS t WHERE t < b AND t <> a AND t = ANY(m.tags))
+    OFFSET 0 -- a fence: without it the planner does not read in parallel
+) c
+ORDER BY c.overlap DESC, c.views DESC, c.published_at DESC NULLS LAST, c.video_id
+LIMIT $6::int
+`
+
+type RelatedByCloseOverlapParams struct {
+	Tags          []string  `json:"tags"`
+	HideSensitive bool      `json:"hide_sensitive"`
+	VideoID       uuid.UUID `json:"video_id"`
+	Category      *string   `json:"category"`
+	Language      *string   `json:"language"`
+	Lim           int32     `json:"lim"`
+}
+
+type RelatedByCloseOverlapRow struct {
+	VideoID   uuid.UUID   `json:"video_id"`
+	ChannelID pgtype.UUID `json:"channel_id"`
+	Overlap   int32       `json:"overlap"`
+}
+
+// The videos RelatedByOverlap scores 3 or more, and some it scores 2: those
+// sharing a tag, the category and the language, and those sharing two tags. Rows
+// scoring 3 or more are therefore exactly the first rows of RelatedByOverlap, at
+// a fraction of the reading. The second branch leaves the first one's rows out,
+// and finds a video by its two lowest shared tags only, so no video comes twice.
+// @tags must hold no duplicates.
+func (q *Queries) RelatedByCloseOverlap(ctx context.Context, arg RelatedByCloseOverlapParams) ([]RelatedByCloseOverlapRow, error) {
+	rows, err := q.db.Query(ctx, relatedByCloseOverlap,
+		arg.Tags,
+		arg.HideSensitive,
+		arg.VideoID,
+		arg.Category,
+		arg.Language,
+		arg.Lim,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []RelatedByCloseOverlapRow
+	for rows.Next() {
+		var i RelatedByCloseOverlapRow
+		if err := rows.Scan(&i.VideoID, &i.ChannelID, &i.Overlap); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const relatedByOverlap = `-- name: RelatedByOverlap :many
 SELECT d.video_id, d.channel_id,
     ( (CASE WHEN d.category IS NOT NULL AND d.category = $1 THEN 1 ELSE 0 END)
