@@ -994,9 +994,11 @@ components:
             hide_sensitive, tag, category, language, license), ignoring
             limit/offset.
             Omitted only when skip_count=true — absent means "not computed",
-            never "zero". In simple mode this is EXACT: it is a count over the
-            same predicates the page query pages over, so
-            `offset + len(ids) == total` is a reliable end-of-results test. In
+            never "zero". In simple mode this is EXACT, so
+            `offset + len(ids) == total` is a reliable end-of-results test,
+            unless the query's words are in 50,000 documents or more: then only
+            the newest and most viewed matches are ranked and `total` is 50,000,
+            a lower bound. In
             advanced mode it is the size of the stage-1 recall set the reranker
             actually saw — the number of ranked results this service can serve —
             which is capped, so it may be a lower bound (see
@@ -1005,17 +1007,16 @@ components:
           type: boolean
           description: >-
             True when `total` is "at least this many" rather than exact: advanced
-            mode reached its recall cap, so further matching documents exist but
-            were never ranked. Always false in simple mode, and false in advanced
-            mode when the recall came back under the cap (there `total` is exact
-            too). Render "top N results" when true, "N results" when false.
+            mode reached its recall cap, or a simple-mode query was too common to
+            rank every match. Further matching documents then exist but were
+            never ranked. Render "N+ results" when true, "N results" when false.
         has_more:
           type: boolean
           description: >-
             True when a further page from this service would return at least one
             result. Exact, and computed independently of `total`, so it stays
-            correct under skip_count. It goes false once the advanced recall
-            ceiling is reached — paging must stop there, and total_is_lower_bound
+            correct under skip_count. It goes false once everything that was
+            ranked has been served — paging must stop there, and total_is_lower_bound
             is what says the corpus was not exhausted.
     RecommendationItem:
       type: object

@@ -147,6 +147,11 @@ are idempotent.
   (per language) and most-viewed orders, once more than 10,000 videos are
   eligible. Those two orders can then be about five minutes old. A takedown is
   not: eligibility and sensitivity are checked on every request.
+- `popular_documents` (5m) — stores the 20,000 most viewed videos, once more
+  than 50,000 are eligible. A search whose words are in 50,000 videos or more
+  ranks only the matches among those and the 50,000 newest, and reports its total
+  as "at least 50,000". Until the job has run, such a search ranks every match,
+  which is slower. A takedown applies at once.
 - `tag_counts` (5m) — stores how many eligible videos carry each tag, which
   orders the tag suggestions, once more than 10,000 videos are eligible. The
   counts can then be about five minutes old; a tag whose videos were all taken

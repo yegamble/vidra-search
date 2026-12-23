@@ -151,6 +151,10 @@ func serve() error {
 		_, err := st.RefreshHomeRankings(ctx, store.HomeRankingMinDocuments, store.HomeRankingDepth)
 		return err
 	}})
+	runner.AddJob(worker.PeriodicJob{Name: "popular_documents", Interval: 5 * time.Minute, Run: func(ctx context.Context) error {
+		_, err := st.RefreshPopularDocuments(ctx, store.PopularMinDocuments, store.PopularDepth)
+		return err
+	}})
 	runner.AddJob(worker.PeriodicJob{Name: "tag_counts", Interval: 5 * time.Minute, Run: func(ctx context.Context) error {
 		_, err := st.RefreshTagCounts(ctx, store.TagCountMinDocuments)
 		return err

@@ -45,6 +45,8 @@ const (
 // Querier is the store surface search reads.
 type Querier interface {
 	SearchSimple(ctx context.Context, arg sqlcgen.SearchSimpleParams) ([]sqlcgen.SearchSimpleRow, error)
+	CountWordMatches(ctx context.Context, arg sqlcgen.CountWordMatchesParams) (int64, error)
+	SearchCommon(ctx context.Context, arg sqlcgen.SearchCommonParams) ([]sqlcgen.SearchCommonRow, error)
 	SearchAdvancedRecall(ctx context.Context, arg sqlcgen.SearchAdvancedRecallParams) ([]sqlcgen.SearchAdvancedRecallRow, error)
 	NeighborAffinity(ctx context.Context, arg sqlcgen.NeighborAffinityParams) ([]sqlcgen.NeighborAffinityRow, error)
 	UserChannelAffinity(ctx context.Context, userID uuid.UUID) ([]sqlcgen.UserChannelAffinityRow, error)
@@ -89,6 +91,19 @@ type Request struct {
 	SkipCount bool
 }
 
+const (
+	// CommonMatches is how many documents a query's words must be in before
+	// simple mode stops ranking all of them. Ranking takes about 6 µs a match.
+	CommonMatches = 50_000
+	// commonNewest is how many of the newest documents are then searched.
+	commonNewest = 50_000
+	// commonEach is the most matches ranked from the newest documents, and again
+	// from the most viewed.
+	commonEach = 5_000
+	// commonMinPool is the fewest matches worth ranking instead of all.
+	commonMinPool = 1_000
+)
+
 // Hit is one ranked result: a video id and its score.
 type Hit struct {
 	VideoID string  `json:"video_id"`
@@ -105,21 +120,22 @@ type Hit struct {
 //     (eligibility, hide_sensitive, tag, category, language, license), ignoring
 //     limit/offset. It is nil only when the caller asked to skip the count; nil
 //     means "not computed", never "zero".
-//   - In SIMPLE mode Total is EXACT. It is counted by the statement that
-//     ranks the page, over the same rows, so `offset + len(IDs) == *Total` is a
-//     reliable end-of-results test.
+//   - In SIMPLE mode Total is EXACT, so `offset + len(IDs) == *Total` is a
+//     reliable end-of-results test, unless the query's words are in
+//     CommonMatches documents or more. Then only the newest and most viewed
+//     matches are ranked and can be paged through, and Total is CommonMatches,
+//     a LOWER BOUND.
 //   - In ADVANCED mode Total is the size of the stage-1 recall set the Go
 //     reranker actually saw — the number of ranked results this service can
 //     serve, not the number of documents in the corpus that match. That recall
 //     is capped (maxRecallLimit), so when the cap is reached Total is a LOWER
 //     BOUND: more matching documents exist, they were never ranked.
-//   - TotalIsLowerBound is true in exactly that case and false everywhere else,
-//     including every simple-mode response and every advanced response whose
-//     recall came back under the cap (there Total is exact too).
+//   - TotalIsLowerBound is true in exactly those two cases and false everywhere
+//     else.
 //   - HasMore is true when a forward page from this service would still return
 //     at least one result. It is exact, and computed independently of Total, so
 //     it stays correct under skip_count. It is false — and paging must stop —
-//     once the recall ceiling is reached, which is precisely when
+//     once everything ranked has been served, which is precisely when
 //     TotalIsLowerBound is the field that explains why.
 //
 // So: HasMore drives "fetch another page"; TotalIsLowerBound qualifies how the
@@ -192,6 +208,9 @@ func (s *Service) searchSimple(ctx context.Context, req Request, normalized stri
 		Off:           int32(offset),
 		Lim:           int32(limit + 1),
 	}
+	if common, ok, err := s.searchCommon(ctx, req, params, limit); err != nil || ok {
+		return common, err
+	}
 	rows, err := s.q.SearchSimple(ctx, params)
 	if err != nil {
 		return Response{}, err
@@ -222,6 +241,52 @@ func (s *Service) searchSimple(ctx context.Context, req Request, normalized stri
 	}
 	resp.IDs = hits
 	return resp, nil
+}
+
+// searchCommon answers for a query whose words are in CommonMatches documents or
+// more, by ranking only the newest and most viewed of them. ok is false when the
+// query is not that common, or when too few of those match to stand in for the
+// rest; the caller then ranks every match.
+func (s *Service) searchCommon(ctx context.Context, req Request, p sqlcgen.SearchSimpleParams, limit int) (resp Response, ok bool, err error) {
+	matches, err := s.q.CountWordMatches(ctx, sqlcgen.CountWordMatchesParams{
+		Query: p.Query, HideSensitive: p.HideSensitive, Tag: p.Tag, Category: p.Category,
+		Language: p.Language, License: p.License, Ceiling: CommonMatches,
+	})
+	if err != nil || matches < CommonMatches {
+		return Response{}, false, err
+	}
+	params := sqlcgen.SearchCommonParams{
+		Query: p.Query, HideSensitive: p.HideSensitive, Tag: p.Tag, Category: p.Category,
+		Language: p.Language, License: p.License, Newest: commonNewest, Each: commonEach, Off: p.Off, Lim: p.Lim,
+	}
+	rows, err := s.q.SearchCommon(ctx, params)
+	if err != nil {
+		return Response{}, false, err
+	}
+	// A page past the end has no row to carry the pool size. It has to be known:
+	// every page of a search must make the same choice below.
+	sized := rows
+	if len(rows) == 0 && p.Off > 0 {
+		params.Off, params.Lim = 0, 1
+		if sized, err = s.q.SearchCommon(ctx, params); err != nil {
+			return Response{}, false, err
+		}
+	}
+	if len(sized) == 0 || sized[0].Pool < commonMinPool {
+		return Response{}, false, nil
+	}
+	resp = Response{Query: req.Query, IDs: []Hit{}, ModelVersion: ModelVersion, TotalIsLowerBound: true}
+	if !req.SkipCount {
+		resp.Total = intPtr(CommonMatches)
+	}
+	if len(rows) > limit {
+		resp.HasMore = true
+		rows = rows[:limit]
+	}
+	for _, r := range rows {
+		resp.IDs = append(resp.IDs, Hit{VideoID: r.VideoID.String(), Score: r.Score})
+	}
+	return resp, true, nil
 }
 
 // intPtr returns a pointer to v (Response.Total distinguishes 0 from "not computed").

@@ -33,11 +33,16 @@ func testID(i int) uuid.UUID {
 // the service asked the database for.
 type fakeQuerier struct {
 	corpus int // documents that match the query + filters
+	pool   int // how many of them SearchCommon ranks
+
+	commonCalls []sqlcgen.SearchCommonParams
 
 	simpleCalls []sqlcgen.SearchSimpleParams
 	recallCalls []sqlcgen.SearchAdvancedRecallParams
 
 	simpleErr error
+	countErr  error
+	commonErr error
 }
 
 func (f *fakeQuerier) SearchSimple(_ context.Context, arg sqlcgen.SearchSimpleParams) ([]sqlcgen.SearchSimpleRow, error) {
@@ -50,6 +55,19 @@ func (f *fakeQuerier) SearchSimple(_ context.Context, arg sqlcgen.SearchSimplePa
 		rows = append(rows, sqlcgen.SearchSimpleRow{VideoID: testID(i), Score: float64(f.corpus - i), Total: int64(f.corpus)})
 	}
 	return rows, nil
+}
+
+func (f *fakeQuerier) CountWordMatches(_ context.Context, arg sqlcgen.CountWordMatchesParams) (int64, error) {
+	return int64(min(f.corpus, int(arg.Ceiling))), f.countErr
+}
+
+func (f *fakeQuerier) SearchCommon(_ context.Context, arg sqlcgen.SearchCommonParams) ([]sqlcgen.SearchCommonRow, error) {
+	f.commonCalls = append(f.commonCalls, arg)
+	rows := []sqlcgen.SearchCommonRow{}
+	for i := int(arg.Off); i < f.pool && len(rows) < int(arg.Lim); i++ {
+		rows = append(rows, sqlcgen.SearchCommonRow{VideoID: testID(i), Score: float64(f.pool - i), Pool: int64(f.pool)})
+	}
+	return rows, f.commonErr
 }
 
 func (f *fakeQuerier) SearchAdvancedRecall(_ context.Context, arg sqlcgen.SearchAdvancedRecallParams) ([]sqlcgen.SearchAdvancedRecallRow, error) {
@@ -162,6 +180,73 @@ func TestSimpleTotalCostsNoExtraStatement(t *testing.T) {
 		}
 		if len(f.simpleCalls) != 1 {
 			t.Errorf("%d hits took %d statements, want 1", corpus, len(f.simpleCalls))
+		}
+	}
+}
+
+// TestCommonWordRanksPartOfTheMatches: at the threshold only the pool is ranked
+// and paged through, and the total says so on every page.
+func TestCommonWordRanksPartOfTheMatches(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		offset, ids int
+		more, skip  bool
+	}{
+		{"first page", 0, 20, true, false},
+		{"last page, exactly full", 1980, 20, false, false},
+		{"past the pool", 4000, 0, false, false},
+		{"skip_count", 0, 20, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeQuerier{corpus: CommonMatches, pool: 2000}
+			resp := mustSearch(t, newTestService(f), Request{Query: "golang", Limit: 20, Offset: tc.offset, SkipCount: tc.skip})
+			if len(resp.IDs) != tc.ids || resp.HasMore != tc.more {
+				t.Errorf("ids = %d, has_more = %v, want %d, %v", len(resp.IDs), resp.HasMore, tc.ids, tc.more)
+			}
+			if !resp.TotalIsLowerBound || (resp.Total == nil) != tc.skip || (!tc.skip && *resp.Total != CommonMatches) {
+				t.Errorf("total = %s, lower bound = %v", totalOf(resp), resp.TotalIsLowerBound)
+			}
+			if len(f.simpleCalls) != 0 {
+				t.Errorf("every match was ranked as well")
+			}
+		})
+	}
+}
+
+// TestEveryMatchIsRankedUnlessCommonAndCovered: below the threshold, or with a
+// pool too small to stand in for the rest, results and total stay exact — on
+// every page, so a client paging through never changes list half-way.
+func TestEveryMatchIsRankedUnlessCommonAndCovered(t *testing.T) {
+	for _, tc := range []struct{ corpus, pool, commonCalls int }{
+		{CommonMatches - 1, 2000, 0},
+		{CommonMatches, commonMinPool - 1, 1},
+		{CommonMatches, 0, 1},
+	} {
+		for _, offset := range []int{0, 1500} {
+			f := &fakeQuerier{corpus: tc.corpus, pool: tc.pool}
+			resp := mustSearch(t, newTestService(f), Request{Query: "golang", Limit: 20, Offset: offset})
+			if len(resp.IDs) != 20 || !resp.HasMore || resp.TotalIsLowerBound {
+				t.Errorf("%+v offset %d: ids = %d, has_more = %v, lower bound = %v", tc, offset, len(resp.IDs), resp.HasMore, resp.TotalIsLowerBound)
+			}
+			if len(f.commonCalls) < tc.commonCalls || (tc.commonCalls == 0 && len(f.commonCalls) > 0) {
+				t.Errorf("%+v: %d pool queries", tc, len(f.commonCalls))
+			}
+		}
+	}
+	// An exact total that happens to equal the threshold must not look like a floor.
+	f := &fakeQuerier{corpus: CommonMatches}
+	if resp := mustSearch(t, newTestService(f), Request{Query: "golang"}); resp.Total == nil || *resp.Total != CommonMatches {
+		t.Errorf("total = %s, want %d", totalOf(resp), CommonMatches)
+	}
+}
+
+func TestCommonWordErrorsSurface(t *testing.T) {
+	for _, f := range []*fakeQuerier{
+		{corpus: 10, countErr: errors.New("boom")},
+		{corpus: CommonMatches, pool: 2000, commonErr: errors.New("boom")},
+	} {
+		if _, err := newTestService(f).Search(context.Background(), Request{Query: "golang"}); err == nil {
+			t.Errorf("want the error surfaced, got nil")
 		}
 	}
 }

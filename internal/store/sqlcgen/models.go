@@ -157,6 +157,11 @@ type SearchModel struct {
 	ActivatedAt    pgtype.Timestamptz `json:"activated_at"`
 }
 
+type SearchPopularDocument struct {
+	Position int32     `json:"position"`
+	VideoID  uuid.UUID `json:"video_id"`
+}
+
 type SearchQueryAggregate struct {
 	NormalizedQuery string `json:"normalized_query"`
 	DisplayQuery    string `json:"display_query"`
