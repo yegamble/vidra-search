@@ -2,7 +2,7 @@
 // GET /internal/v1/suggestions. It normalizes the prefix, gathers doc-derived
 // candidate streams (title/channel/tag), consults an aggregate-query stream
 // (a no-op seam in W1, swapped for query_aggregates in W2), corrects misspelt words
-// when nothing but the viewer's own searches starts with the prefix, falls back to a trigram typo match when
+// when no video, channel or tag starts with the prefix, falls back to a trigram typo match when
 // matches are still scarce, then blends and dedupes via
 // internal/ranking. It NEVER returns a 5xx: any internal trouble degrades to an
 // empty suggestion list.
@@ -21,6 +21,7 @@ import (
 	"github.com/vidra/vidra-search/internal/normalize"
 	"github.com/vidra/vidra-search/internal/paging"
 	"github.com/vidra/vidra-search/internal/ranking"
+	"github.com/vidra/vidra-search/internal/spelling"
 	"github.com/vidra/vidra-search/internal/store/sqlcgen"
 )
 
@@ -49,8 +50,7 @@ type Querier interface {
 	TagCountsReady(ctx context.Context) (bool, error)
 	SuggestCountedTagPrefix(ctx context.Context, arg sqlcgen.SuggestCountedTagPrefixParams) ([]sqlcgen.SuggestCountedTagPrefixRow, error)
 	SuggestTitleFuzzy(ctx context.Context, arg sqlcgen.SuggestTitleFuzzyParams) ([]sqlcgen.SuggestTitleFuzzyRow, error)
-	KnownTitleWords(ctx context.Context, arg sqlcgen.KnownTitleWordsParams) ([]string, error)
-	SimilarTitleWords(ctx context.Context, arg sqlcgen.SimilarTitleWordsParams) ([]string, error)
+	spelling.Querier
 	SuggestUserHistoryPrefix(ctx context.Context, arg sqlcgen.SuggestUserHistoryPrefixParams) ([]sqlcgen.SuggestUserHistoryPrefixRow, error)
 }
 
@@ -329,12 +329,12 @@ func (s *Service) candidates(ctx context.Context, normalized string, req Request
 		if c.ExactPrefix {
 			exact++
 		}
-		// The viewer's own earlier searches may hold the same mistake.
-		matched = matched || !c.IsPersonal
+		// Earlier searches, the viewer's or everyone's, may hold the same mistake.
+		matched = matched || c.Source == ranking.SourceDoc
 	}
 	corrected := 0
 	if !matched {
-		q, err := s.correct(ctx, normalized)
+		q, err := spelling.Correct(ctx, s.q, normalized, true)
 		if err != nil {
 			return nil, err
 		}

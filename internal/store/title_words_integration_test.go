@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/vidra/vidra-search/internal/search"
 	"github.com/vidra/vidra-search/internal/store/sqlcgen"
 	"github.com/vidra/vidra-search/internal/suggest"
 )
@@ -42,7 +43,7 @@ func TestIntegrationMisspeltWordsAreCorrected(t *testing.T) {
 		t.Helper()
 		for _, s := range env.sugg.Suggest(ctx, suggest.Request{Query: q, HideSensitive: hide}).Suggestions {
 			texts = append(texts, s.Text)
-			if s.VideoID == "" {
+			if s.VideoID == "" && s.Text != q {
 				t.Errorf("%q: %q has no video for vidra-core to check", q, s.Text)
 			}
 		}
@@ -89,6 +90,38 @@ func TestIntegrationMisspeltWordsAreCorrected(t *testing.T) {
 	}
 	if !slices.Contains(texts, sunset) || !slices.Contains(texts, "sunsett") {
 		t.Errorf("with history: %q, want both the earlier search and %q", texts, sunset)
+	}
+
+	// Nor does a mistake many viewers have made.
+	exec(`INSERT INTO search.query_aggregates (normalized_query, display_query, total_count, decayed_freq, suggestible, first_seen, last_seen)
+		VALUES ('quoka', 'quoka', 9, 9, true, now(), now())`)
+	if got := suggest("quoka", true); !slices.Contains(got, quokka) {
+		t.Errorf("with a popular mistake: %q, want %q among them", got, quokka)
+	}
+	exec(`DELETE FROM search.query_aggregates`)
+
+	// Search uses the same words, within its filters.
+	for _, mode := range []string{"simple", "advanced"} {
+		for _, tc := range []struct {
+			req       search.Request
+			corrected string
+			ids       int
+		}{
+			{search.Request{Query: "quoka", HideSensitive: true}, "quokka", 1},
+			{search.Request{Query: "quoka ISLNAD"}, "quokka island", 1},
+			{search.Request{Query: "quokka"}, "", 1},
+			{search.Request{Query: "quoka", Tag: "tagonly"}, "quokka", 1},
+			{search.Request{Query: "quoka", Tag: "other"}, "", 0},
+			{search.Request{Query: "forbiden"}, "forbidden", 1},
+			{search.Request{Query: "forbiden", HideSensitive: true}, "", 0},
+			{search.Request{Query: "zepelin"}, "", 0},
+		} {
+			tc.req.Mode = mode
+			got, err := env.search.Search(ctx, tc.req)
+			if err != nil || got.CorrectedQuery != tc.corrected || len(got.IDs) != tc.ids || got.Total == nil || *got.Total != tc.ids {
+				t.Errorf("search %+v = %+v (%v), want %d for %q", tc.req, got, err, tc.ids, tc.corrected)
+			}
+		}
 	}
 
 	// Taken down: gone from the suggestions at once, from the words at the next run.

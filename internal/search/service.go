@@ -21,6 +21,7 @@ import (
 	"github.com/vidra/vidra-search/internal/paging"
 	"github.com/vidra/vidra-search/internal/pgconv"
 	"github.com/vidra/vidra-search/internal/ranking"
+	"github.com/vidra/vidra-search/internal/spelling"
 	"github.com/vidra/vidra-search/internal/store/sqlcgen"
 )
 
@@ -52,6 +53,7 @@ type Querier interface {
 	NeighborAffinity(ctx context.Context, arg sqlcgen.NeighborAffinityParams) ([]sqlcgen.NeighborAffinityRow, error)
 	UserChannelAffinity(ctx context.Context, userID uuid.UUID) ([]sqlcgen.UserChannelAffinityRow, error)
 	NeighborScoresFromSeeds(ctx context.Context, arg sqlcgen.NeighborScoresFromSeedsParams) ([]sqlcgen.NeighborScoresFromSeedsRow, error)
+	spelling.Querier
 }
 
 // RankerProvider chooses the reranker for a request given the model version an
@@ -145,10 +147,13 @@ type Hit struct {
 // So: HasMore drives "fetch another page"; TotalIsLowerBound qualifies how the
 // total should be rendered ("2,000 results" vs "top 2,000 results").
 type Response struct {
-	Query        string                 `json:"query"`
-	IDs          []Hit                  `json:"ids"`
-	ModelVersion string                 `json:"model_version"`
-	Experiment   *experiment.Assignment `json:"experiment,omitempty"`
+	Query string `json:"query"`
+	// CorrectedQuery is what was searched for instead when Query matched nothing and
+	// has misspelt words; every other field is then about it. Empty otherwise.
+	CorrectedQuery string                 `json:"corrected_query,omitempty"`
+	IDs            []Hit                  `json:"ids"`
+	ModelVersion   string                 `json:"model_version"`
+	Experiment     *experiment.Assignment `json:"experiment,omitempty"`
 	// Total is the hit count described above; nil when skip_count was requested.
 	Total *int `json:"total,omitempty"`
 	// TotalIsLowerBound marks Total as "at least this many" rather than exact.
@@ -213,7 +218,8 @@ func NewService(q Querier, ranker RankerProvider, exp Experimenter, session Sess
 
 // Search runs the query and returns ranked ids. An empty (or whitespace-only)
 // query returns no results rather than the whole corpus. mode=advanced runs the
-// two-stage funnel; any other mode runs simple-mode SQL scoring.
+// two-stage funnel; any other mode runs simple-mode SQL scoring. A query that
+// matches nothing is searched for again with its misspelt words corrected.
 func (s *Service) Search(ctx context.Context, req Request) (Response, error) {
 	normalized := normalize.Normalize(req.Query)
 	if normalized == "" {
@@ -221,6 +227,72 @@ func (s *Service) Search(ctx context.Context, req Request) (Response, error) {
 		// than leaving the client to guess whether the total was skipped.
 		return Response{Query: req.Query, IDs: []Hit{}, ModelVersion: ModelVersion, Total: intPtr(0)}, nil
 	}
+	// The corrected query, if there is one, is searched for at the same time: one after
+	// the other can outlast vidra-core's patience (800 ms) on a large catalogue.
+	type answer struct {
+		resp *Response
+		err  error
+	}
+	correcting, stop := context.WithCancel(ctx)
+	defer stop()
+	corrected := make(chan answer, 1)
+	go func() {
+		resp, err := s.searchCorrected(correcting, req, normalized)
+		corrected <- answer{resp, err}
+	}()
+	resp, err := s.search(ctx, req, normalized)
+	if err != nil || len(resp.IDs) > 0 || (resp.Total != nil && *resp.Total > 0) {
+		stop()
+		<-corrected
+		return resp, err
+	}
+	// Finding nothing is a complete answer, so a failure from here on returns that.
+	better := <-corrected
+	if better.err == nil && better.resp != nil {
+		var none bool
+		if none, better.err = s.matchesNothing(ctx, req, resp, normalized); none && better.err == nil {
+			return *better.resp, nil
+		}
+	}
+	if better.err != nil {
+		s.logger.WarnContext(ctx, "search: spelling not corrected", "error", better.err)
+	}
+	return resp, nil
+}
+
+// searchCorrected answers for the query with its misspelt words corrected. It returns
+// nil when there is nothing to correct or the corrected query matches nothing either.
+func (s *Service) searchCorrected(ctx context.Context, req Request, normalized string) (*Response, error) {
+	query, err := spelling.Correct(ctx, s.q, normalized, false)
+	if err != nil || query == "" {
+		return nil, err
+	}
+	resp, err := s.search(ctx, req, query)
+	if err != nil {
+		return nil, err
+	}
+	if none, err := s.matchesNothing(ctx, req, resp, query); err != nil || none {
+		return nil, err
+	}
+	resp.CorrectedQuery = query
+	return &resp, nil
+}
+
+// matchesNothing tells a query without matches from a page past its last one, so that
+// either every page of a search is corrected or none is.
+func (s *Service) matchesNothing(ctx context.Context, req Request, resp Response, query string) (bool, error) {
+	if len(resp.IDs) > 0 {
+		return false, nil
+	}
+	if resp.Total == nil && paging.Offset(req.Offset) > 0 {
+		req.Offset, req.Limit = 0, 1
+		first, err := s.search(ctx, req, query)
+		return len(first.IDs) == 0, err
+	}
+	return resp.Total == nil || *resp.Total == 0, nil
+}
+
+func (s *Service) search(ctx context.Context, req Request, normalized string) (Response, error) {
 	if req.Mode == "advanced" {
 		return s.searchAdvanced(ctx, req, normalized)
 	}
