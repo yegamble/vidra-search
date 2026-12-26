@@ -181,13 +181,19 @@ const suggestTitleFuzzy = `-- name: SuggestTitleFuzzy :many
 SELECT DISTINCT ON (lower(d.title)) d.title,
        similarity(lower(d.title), $1::text)::real AS sim,
        d.views, d.video_id
-FROM search.documents d
+FROM (
+  SELECT m.video_id, m.kind, m.channel_id, m.channel_handle, m.channel_name, m.owner_id, m.title, m.description, m.tags, m.category, m.language, m.duration_seconds, m.is_sensitive, m.eligible, m.suppressed_reason, m.views, m.likes, m.published_at, m.source_updated_at, m.indexed_at, m.reconcile_run_id, m.tsv, m.license FROM search.documents m
+  WHERE cardinality(show_trgm($1::text)) <= 12
+    AND lower(m.title) % $1::text
+    AND ARRAY[cardinality(show_trgm(lower(m.title)))] &&
+        (array_positions(array_fill(1, ARRAY[ceil(cardinality(show_trgm($1::text)) / 0.349)::int]), 1))[floor(cardinality(show_trgm($1::text)) * 0.349)::int:]
+  UNION ALL
+  SELECT m.video_id, m.kind, m.channel_id, m.channel_handle, m.channel_name, m.owner_id, m.title, m.description, m.tags, m.category, m.language, m.duration_seconds, m.is_sensitive, m.eligible, m.suppressed_reason, m.views, m.likes, m.published_at, m.source_updated_at, m.indexed_at, m.reconcile_run_id, m.tsv, m.license FROM search.documents m
+  WHERE cardinality(show_trgm($1::text)) > 12
+    AND lower(m.title) % $1::text
+) d
 WHERE d.eligible
   AND (NOT $2::bool OR NOT d.is_sensitive)
-  -- ` + "`" + `%` + "`" + ` recalls trigram candidates via the lower(title) GIN index (threshold
-  -- pg_trgm.similarity_threshold=0.3); the explicit >= 0.35 then refines to the
-  -- algorithms-report cutoff on that small candidate set (was a full seq scan).
-  AND lower(d.title) % $1::text
   AND similarity(lower(d.title), $1::text) >= 0.35
 ORDER BY lower(d.title), sim DESC
 LIMIT $3::int
@@ -211,6 +217,13 @@ type SuggestTitleFuzzyRow struct {
 // video_id (representative eligible doc) rides along so the gateway can re-check
 // the fuzzy-matched title against the authoritative video row (H1), exactly as
 // the exact-prefix stream does.
+//
+// `%` recalls trigram candidates via the title's GIN index (threshold
+// pg_trgm.similarity_threshold=0.3); the explicit >= 0.35 then refines to the
+// algorithms-report cutoff on that small candidate set (was a full seq scan). A
+// title with too few or too many trigrams cannot reach 0.35, and that index knows
+// how many each has (0028); SearchSimple explains why only short queries ask. 0.349
+// leaves room for rounding.
 func (q *Queries) SuggestTitleFuzzy(ctx context.Context, arg SuggestTitleFuzzyParams) ([]SuggestTitleFuzzyRow, error) {
 	rows, err := q.db.Query(ctx, suggestTitleFuzzy, arg.Q, arg.HideSensitive, arg.Lim)
 	if err != nil {

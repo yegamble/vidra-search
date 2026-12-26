@@ -50,7 +50,8 @@ func seedSearchable(t *testing.T, env *testEnv) {
 	// several, or all of the ways, and scores tie. The titles sit on both sides
 	// of the similarity threshold for short queries; "aaaaaaaaaaaaaaaa" is long
 	// with few trigrams; "su.abcdef" is exactly at the threshold for "su", as a host
-	// name full-text does not split. "!!" and "-sunset" are found only as a tag or
+	// name full-text does not split. "sea" and "sunset.harbour.com on" have nearly the
+	// fewest and the most trigrams that can resemble "sea sunsetty" and "sunset". "!!" and "-sunset" are found only as a tag or
 	// channel, never as words. The other tags are ones a text cast could mangle.
 	if _, err := env.store.Pool.Exec(context.Background(), `INSERT INTO search.documents
 		(video_id, title, channel_name, tags, eligible, is_sensitive, category, language, license, views, published_at, source_updated_at)
@@ -62,7 +63,8 @@ func seedSearchable(t *testing.T, env *testEnv) {
 		       date_trunc('day', now()) - interval '40 days'
 		FROM unnest(ARRAY['su', 'Sun', 'sun', 'sung', 'sum up', 'suns out', 'sun sea', 'the sun', 'sun and sea', 'Sunset', 'sunsets', 'sunset launch',
 		                  'launch at sunset', 'sunset over the long harbour wall', 'unrelated words entirely', 'aaaaaaaaaaaaaaaa', 'aa', 'a', '日の出', '日本',
-		                  'null', 'su.com', 'su.abcdef', 'c++', 'rock, paper', '50%', 'éclair', 'Éclairs']) WITH ORDINALITY t(title, n),
+		                  'null', 'su.com', 'su.abcdef', 'c++', 'rock, paper', '50%', 'éclair', 'Éclairs',
+		                  'sea', 'sunset.harbour.com on']) WITH ORDINALITY t(title, n),
 		     (VALUES (1, 'Sunset'), (2, 'Harbour TV'), (3, NULL), (4, '!!')) c(n, name),
 		     (VALUES (1, '{}'::text[]), (2, ARRAY['sunset', 'SU']), (3, ARRAY['rock, paper', 'NULL', 'a"b', 'c\\d', '{x}', '', ' sun ']),
 		             (4, ARRAY['sunset launch', 'C++', 'Éclair', NULL]), (5, ARRAY['!!', '-sunset'])) g(n, tags)`); err != nil {
@@ -82,7 +84,7 @@ func TestIntegrationSearchSimpleMatchesTheSingleOrStatement(t *testing.T) {
 	}
 	matched := 0
 	for _, query := range []string{
-		"a", "aa", "aaa", "s", "su", "sun", "suns", "sunset", "sunsett", "sunset launch", "launch", "-sunset", "sun or launch", `"sunset launch"`,
+		"a", "aa", "aaa", "s", "su", "sun", "suns", "sunset", "sunsett", "sea sunset", "sea sunsetty", "sea sunsettyy", "sunset launch", "launch", "-sunset", "sun or launch", `"sunset launch"`,
 		"harbour tv", "日", "日本", "日の出", "null", "c++", "rock, paper", `a"b`, `c\d`, "{x}", "50%", "éclair", "the", "zzqxv", "!!",
 	} {
 		for i, p := range filters {

@@ -28,7 +28,14 @@ WITH top AS MATERIALIZED (
         AND NOT m.tsv @@ websearch_to_tsquery('simple', @query::text)
       UNION ALL
       SELECT m.* FROM search.documents m
-      WHERE cardinality(show_trgm(@query::text)) > 4
+      WHERE cardinality(show_trgm(@query::text)) BETWEEN 5 AND 12
+        AND lower(m.title) % @query::text
+        AND ARRAY[cardinality(show_trgm(lower(m.title)))] &&
+            (array_positions(array_fill(1, ARRAY[ceil(cardinality(show_trgm(@query::text)) / show_limit())::int]), 1))[floor(cardinality(show_trgm(@query::text)) * show_limit())::int:]
+        AND NOT m.tsv @@ websearch_to_tsquery('simple', @query::text)
+      UNION ALL
+      SELECT m.* FROM search.documents m
+      WHERE cardinality(show_trgm(@query::text)) > 12
         AND lower(m.title) % @query::text
         AND NOT m.tsv @@ websearch_to_tsquery('simple', @query::text)
       UNION ALL

@@ -83,7 +83,7 @@ func TestIntegrationSearchAdvancedRecallMatchesTheSingleOrStatement(t *testing.T
 	}
 	matched, clicked := 0, 0
 	for _, query := range []string{
-		"a", "aa", "aaa", "s", "su", "sun", "suns", "sunset", "sunsett", "sunset launch", "launch", "-sunset", "sun or launch", `"sunset launch"`,
+		"a", "aa", "aaa", "s", "su", "sun", "suns", "sunset", "sunsett", "sea sunset", "sea sunsetty", "sea sunsettyy", "sunset launch", "launch", "-sunset", "sun or launch", `"sunset launch"`,
 		"harbour tv", "日", "日本", "日の出", "null", "c++", "rock, paper", `a"b`, `c\d`, "{x}", "50%", "éclair", "the", "zzqxv", "!!",
 	} {
 		for i, p := range filters {
