@@ -159,7 +159,7 @@ func serve() error {
 		_, err := st.RefreshTagCounts(ctx, store.TagCountMinDocuments)
 		return err
 	}})
-	runner.AddJob(worker.PeriodicJob{Name: "title_words", Interval: time.Hour, Run: func(ctx context.Context) error {
+	runner.AddJob(worker.PeriodicJob{Name: "title_words", Interval: 15 * time.Minute, Run: func(ctx context.Context) error {
 		_, err := st.RefreshTitleWords(ctx)
 		return err
 	}})
