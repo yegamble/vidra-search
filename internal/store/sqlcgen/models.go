@@ -212,6 +212,11 @@ type SearchTagCount struct {
 	VideoID     uuid.UUID `json:"video_id"`
 }
 
+type SearchTitleWord struct {
+	Word   string `json:"word"`
+	Videos int64  `json:"videos"`
+}
+
 type SearchUserSearchHistory struct {
 	UserID          uuid.UUID `json:"user_id"`
 	NormalizedQuery string    `json:"normalized_query"`

@@ -1,8 +1,9 @@
 // Package suggest implements the autosuggest pipeline (§1.6) for
 // GET /internal/v1/suggestions. It normalizes the prefix, gathers doc-derived
 // candidate streams (title/channel/tag), consults an aggregate-query stream
-// (a no-op seam in W1, swapped for query_aggregates in W2), falls back to a
-// trigram typo match when exact prefixes are scarce, then blends and dedupes via
+// (a no-op seam in W1, swapped for query_aggregates in W2), corrects misspelt words
+// when nothing but the viewer's own searches starts with the prefix, falls back to a trigram typo match when
+// matches are still scarce, then blends and dedupes via
 // internal/ranking. It NEVER returns a 5xx: any internal trouble degrades to an
 // empty suggestion list.
 package suggest
@@ -34,6 +35,10 @@ const (
 	// cachePrefixMax is the longest prefix cached in Redis (hot, high-fanout
 	// short prefixes only).
 	cachePrefixMax = 3
+	// fuzzyExtra is how long the trigram match may take when corrected titles are
+	// already in hand. On a large catalogue it can outlast vidra-core's patience
+	// (250 ms), and nothing would be shown at all.
+	fuzzyExtra = 100 * time.Millisecond
 )
 
 // Querier is the store surface the suggestion pipeline reads.
@@ -44,6 +49,8 @@ type Querier interface {
 	TagCountsReady(ctx context.Context) (bool, error)
 	SuggestCountedTagPrefix(ctx context.Context, arg sqlcgen.SuggestCountedTagPrefixParams) ([]sqlcgen.SuggestCountedTagPrefixRow, error)
 	SuggestTitleFuzzy(ctx context.Context, arg sqlcgen.SuggestTitleFuzzyParams) ([]sqlcgen.SuggestTitleFuzzyRow, error)
+	KnownTitleWords(ctx context.Context, arg sqlcgen.KnownTitleWordsParams) ([]string, error)
+	SimilarTitleWords(ctx context.Context, arg sqlcgen.SimilarTitleWordsParams) ([]string, error)
 	SuggestUserHistoryPrefix(ctx context.Context, arg sqlcgen.SuggestUserHistoryPrefixParams) ([]sqlcgen.SuggestUserHistoryPrefixRow, error)
 }
 
@@ -316,18 +323,47 @@ func (s *Service) candidates(ctx context.Context, normalized string, req Request
 		}
 	}
 
-	// Typo fallback only when exact-prefix candidates are short of the limit.
-	exact := 0
+	// Typo fallbacks only when exact-prefix candidates are short of the limit.
+	exact, matched := 0, false
 	for _, c := range cands {
 		if c.ExactPrefix {
 			exact++
 		}
+		// The viewer's own earlier searches may hold the same mistake.
+		matched = matched || !c.IsPersonal
 	}
-	if exact < limit {
-		fuzzy, err := s.q.SuggestTitleFuzzy(ctx, sqlcgen.SuggestTitleFuzzyParams{
+	corrected := 0
+	if !matched {
+		q, err := s.correct(ctx, normalized)
+		if err != nil {
+			return nil, err
+		}
+		if q != "" {
+			titles, err := s.q.SuggestTitlePrefix(ctx, sqlcgen.SuggestTitlePrefixParams{
+				HideSensitive: req.HideSensitive, Prefix: q, Lim: streamLimit,
+			})
+			if err != nil {
+				return nil, err
+			}
+			for _, r := range titles {
+				cands = append(cands, ranking.Candidate{
+					Text: r.Title, Kind: ranking.KindQuery, Source: ranking.SourceDoc,
+					VideoID: r.VideoID.String(), ExactPrefix: false, Popularity: float64(r.Views),
+				})
+			}
+			corrected = len(titles)
+		}
+	}
+	if exact+corrected < limit {
+		fctx, cancel := ctx, context.CancelFunc(func() {})
+		if corrected > 0 {
+			fctx, cancel = context.WithTimeout(ctx, fuzzyExtra)
+		}
+		defer cancel()
+		fuzzy, err := s.q.SuggestTitleFuzzy(fctx, sqlcgen.SuggestTitleFuzzyParams{
 			Q: normalized, HideSensitive: req.HideSensitive, Lim: streamLimit,
 		})
-		if err != nil {
+		if err != nil && (corrected == 0 || ctx.Err() != nil || fctx.Err() == nil) {
 			return nil, err
 		}
 		for _, r := range fuzzy {
