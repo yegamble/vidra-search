@@ -81,7 +81,7 @@ func newTestEnv(t *testing.T) *testEnv {
 	if _, err := st.Pool.Exec(ctx, `TRUNCATE
 		search.catalog_snapshot_pages, search.catalog_snapshots,
 		search.catalog_scopes, search.catalog_epochs,
-		search.documents, search.home_rankings, search.popular_documents, search.tag_counts, search.events_inbox, search.service_config,
+		search.documents, search.home_rankings, search.popular_documents, search.tag_counts, search.title_words, search.events_inbox, search.service_config,
 		search.query_log, search.query_aggregates, search.user_search_history,
 		search.user_watch_projection, search.behavior_events,
 		search.query_video_engagement, search.worker_cursors,

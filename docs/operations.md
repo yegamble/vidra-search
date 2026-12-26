@@ -156,6 +156,10 @@ are idempotent.
   orders the tag suggestions, once more than 10,000 videos are eligible. The
   counts can then be about five minutes old; a tag whose videos were all taken
   down is dropped at once.
+- `title_words` (1h) — lists the words used in video titles (in at least two, once
+  more than 10,000 videos are eligible). When nothing starts with what a viewer
+  typed, suggestions replace each misspelt word with the closest of these. A new
+  word can take an hour to be offered; the titles suggested are always current.
 - `suggestible_reeval` (24h) — recomputes `query_aggregates.suggestible` AND the
   popularity counters (`total_count`, `decayed_freq`, `first_seen`, `last_seen`)
   for EVERY row against the surviving `query_log`, not just rows with new
