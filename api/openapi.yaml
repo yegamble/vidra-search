@@ -977,6 +977,12 @@ components:
       properties:
         query:
           type: string
+        corrected_query:
+          type: string
+          description: >-
+            What was searched for instead, when `query` matched nothing and has
+            misspelt words: each is replaced by the closest word used in video
+            titles. The rest of the response is then about it. Omitted otherwise.
         ids:
           type: array
           items:

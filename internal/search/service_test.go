@@ -5,7 +5,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"reflect"
+	"slices"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -37,6 +39,11 @@ type fakeQuerier struct {
 	corpus int // documents that match the query + filters
 	pool   int // how many of them SearchCommon ranks
 
+	only     string // when set, the one query that matches anything
+	words    []string
+	wordsErr error
+
+	mu          sync.Mutex // a corrected query is searched for at the same time
 	commonCalls []sqlcgen.SearchCommonParams
 
 	simpleCalls []sqlcgen.SearchSimpleParams
@@ -50,13 +57,37 @@ type fakeQuerier struct {
 	onCount, onCommon func()
 }
 
+// matching is how many documents match a query.
+func (f *fakeQuerier) matching(query string) int {
+	if f.only != "" && query != f.only {
+		return 0
+	}
+	return f.corpus
+}
+
+func (f *fakeQuerier) KnownTitleWords(_ context.Context, arg sqlcgen.KnownTitleWordsParams) ([]string, error) {
+	var known []string
+	for _, w := range arg.Words {
+		if slices.Contains(f.words, w) {
+			known = append(known, w)
+		}
+	}
+	return known, f.wordsErr
+}
+
+func (f *fakeQuerier) SimilarTitleWords(context.Context, sqlcgen.SimilarTitleWordsParams) ([]string, error) {
+	return f.words, nil
+}
+
 func (f *fakeQuerier) SearchSimple(_ context.Context, arg sqlcgen.SearchSimpleParams) ([]sqlcgen.SearchSimpleRow, error) {
+	f.mu.Lock()
 	f.simpleCalls = append(f.simpleCalls, arg)
+	f.mu.Unlock()
 	if f.simpleErr != nil {
 		return nil, f.simpleErr
 	}
 	rows := []sqlcgen.SearchSimpleRow{}
-	for i := int(arg.Off); i < f.corpus && len(rows) < int(arg.Lim); i++ {
+	for i := int(arg.Off); i < f.matching(arg.Query) && len(rows) < int(arg.Lim); i++ {
 		rows = append(rows, sqlcgen.SearchSimpleRow{VideoID: testID(i), Score: float64(f.corpus - i), Total: int64(f.corpus)})
 	}
 	return rows, nil
@@ -66,14 +97,16 @@ func (f *fakeQuerier) CountWordMatches(_ context.Context, arg sqlcgen.CountWordM
 	if f.onCount != nil {
 		f.onCount()
 	}
-	return int64(min(f.corpus, int(arg.Ceiling))), f.countErr
+	return int64(min(f.matching(arg.Query), int(arg.Ceiling))), f.countErr
 }
 
 func (f *fakeQuerier) SearchCommon(_ context.Context, arg sqlcgen.SearchCommonParams) ([]sqlcgen.SearchCommonRow, error) {
 	if f.onCommon != nil {
 		f.onCommon()
 	}
+	f.mu.Lock()
 	f.commonCalls = append(f.commonCalls, arg)
+	f.mu.Unlock()
 	rows := []sqlcgen.SearchCommonRow{}
 	for i := int(arg.Off); i < f.pool && len(rows) < int(arg.Lim); i++ {
 		rows = append(rows, sqlcgen.SearchCommonRow{VideoID: testID(i), Score: float64(f.pool - i), Pool: int64(f.pool)})
@@ -82,9 +115,11 @@ func (f *fakeQuerier) SearchCommon(_ context.Context, arg sqlcgen.SearchCommonPa
 }
 
 func (f *fakeQuerier) SearchAdvancedRecall(_ context.Context, arg sqlcgen.SearchAdvancedRecallParams) ([]sqlcgen.SearchAdvancedRecallRow, error) {
+	f.mu.Lock()
 	f.recallCalls = append(f.recallCalls, arg)
+	f.mu.Unlock()
 	rows := []sqlcgen.SearchAdvancedRecallRow{}
-	for i := 0; i < f.corpus && len(rows) < int(arg.Lim); i++ {
+	for i := 0; i < f.matching(arg.Query) && len(rows) < int(arg.Lim); i++ {
 		rows = append(rows, sqlcgen.SearchAdvancedRecallRow{
 			VideoID: testID(i),
 			TsRank:  float64(f.corpus - i),

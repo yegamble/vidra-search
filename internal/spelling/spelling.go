@@ -1,4 +1,7 @@
-package suggest
+// Package spelling corrects misspelt words against the words used in video titles
+// (search.title_words). Suggestions and search use it when nothing matches what was
+// typed.
+package spelling
 
 import (
 	"context"
@@ -20,11 +23,25 @@ const (
 	similarLimit = 20
 )
 
-// correct returns the query with its misspelt words replaced by the closest words
-// used in titles, or "" when there is nothing to correct or a word has no close one.
-func (s *Service) correct(ctx context.Context, normalized string) (string, error) {
+// Querier is the store surface corrections read.
+type Querier interface {
+	KnownTitleWords(ctx context.Context, arg sqlcgen.KnownTitleWordsParams) ([]string, error)
+	SimilarTitleWords(ctx context.Context, arg sqlcgen.SimilarTitleWordsParams) ([]string, error)
+}
+
+// Correct returns a normalized query with its misspelt words replaced by the closest
+// words used in titles, or "" when there is nothing to correct or a word has no close
+// one. With typing set, the last word is left alone while a used word starts with it.
+func Correct(ctx context.Context, q Querier, normalized string, typing bool) (string, error) {
 	words := strings.Fields(normalized)
-	known, err := s.q.KnownTitleWords(ctx, sqlcgen.KnownTitleWordsParams{Words: words, Last: words[len(words)-1]})
+	if len(words) == 0 {
+		return "", nil
+	}
+	last := ""
+	if typing {
+		last = words[len(words)-1]
+	}
+	known, err := q.KnownTitleWords(ctx, sqlcgen.KnownTitleWordsParams{Words: words, Last: last})
 	if err != nil {
 		return "", err
 	}
@@ -36,7 +53,7 @@ func (s *Service) correct(ctx context.Context, normalized string) (string, error
 		if corrected++; corrected > maxMisspelt {
 			return "", nil
 		}
-		similar, err := s.q.SimilarTitleWords(ctx, sqlcgen.SimilarTitleWordsParams{Word: w, Swaps: swaps(w), Lim: similarLimit})
+		similar, err := q.SimilarTitleWords(ctx, sqlcgen.SimilarTitleWordsParams{Word: w, Swaps: swaps(w), Lim: similarLimit})
 		if err != nil {
 			return "", err
 		}
