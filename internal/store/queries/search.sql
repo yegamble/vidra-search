@@ -15,10 +15,14 @@
 -- branches must stay disjoint: each excludes the ones before it, or a document
 -- would be returned and counted twice.
 --
--- Resemblance has two branches and the query's length picks one: up to four
+-- Resemblance has three branches and the query's length picks one. Up to four
 -- trigrams (three letters) it starts from the titles short enough to qualify
--- (0025), beyond that from the trigram index. show_limit() is the threshold
--- the % operator uses.
+-- (0025). Beyond that it starts from the trigram index, up to twelve (a word)
+-- giving it the trigram counts that can qualify as well, so it rejects the other
+-- titles unread (0028); for longer queries nearly every count can, and testing it
+-- only costs time. generate_series would list the counts more plainly, but keeps
+-- the branch out of parallel workers. show_limit() is the threshold the % operator
+-- uses.
 --
 -- The tag branch is skipped for plain words. Tags are part of tsv, so a document
 -- tagged with exactly those words already matched in the first branch, and the
@@ -53,7 +57,14 @@ FROM (
       AND NOT m.tsv @@ websearch_to_tsquery('simple', @query::text)
     UNION ALL
     SELECT m.* FROM search.documents m
-    WHERE cardinality(show_trgm(@query::text)) > 4
+    WHERE cardinality(show_trgm(@query::text)) BETWEEN 5 AND 12
+      AND lower(m.title) % @query::text
+      AND ARRAY[cardinality(show_trgm(lower(m.title)))] &&
+          (array_positions(array_fill(1, ARRAY[ceil(cardinality(show_trgm(@query::text)) / show_limit())::int]), 1))[floor(cardinality(show_trgm(@query::text)) * show_limit())::int:]
+      AND NOT m.tsv @@ websearch_to_tsquery('simple', @query::text)
+    UNION ALL
+    SELECT m.* FROM search.documents m
+    WHERE cardinality(show_trgm(@query::text)) > 12
       AND lower(m.title) % @query::text
       AND NOT m.tsv @@ websearch_to_tsquery('simple', @query::text)
     UNION ALL

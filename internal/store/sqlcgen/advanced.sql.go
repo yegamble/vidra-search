@@ -209,7 +209,14 @@ WITH top AS MATERIALIZED (
         AND NOT m.tsv @@ websearch_to_tsquery('simple', $1::text)
       UNION ALL
       SELECT m.video_id, m.kind, m.channel_id, m.channel_handle, m.channel_name, m.owner_id, m.title, m.description, m.tags, m.category, m.language, m.duration_seconds, m.is_sensitive, m.eligible, m.suppressed_reason, m.views, m.likes, m.published_at, m.source_updated_at, m.indexed_at, m.reconcile_run_id, m.tsv, m.license FROM search.documents m
-      WHERE cardinality(show_trgm($1::text)) > 4
+      WHERE cardinality(show_trgm($1::text)) BETWEEN 5 AND 12
+        AND lower(m.title) % $1::text
+        AND ARRAY[cardinality(show_trgm(lower(m.title)))] &&
+            (array_positions(array_fill(1, ARRAY[ceil(cardinality(show_trgm($1::text)) / show_limit())::int]), 1))[floor(cardinality(show_trgm($1::text)) * show_limit())::int:]
+        AND NOT m.tsv @@ websearch_to_tsquery('simple', $1::text)
+      UNION ALL
+      SELECT m.video_id, m.kind, m.channel_id, m.channel_handle, m.channel_name, m.owner_id, m.title, m.description, m.tags, m.category, m.language, m.duration_seconds, m.is_sensitive, m.eligible, m.suppressed_reason, m.views, m.likes, m.published_at, m.source_updated_at, m.indexed_at, m.reconcile_run_id, m.tsv, m.license FROM search.documents m
+      WHERE cardinality(show_trgm($1::text)) > 12
         AND lower(m.title) % $1::text
         AND NOT m.tsv @@ websearch_to_tsquery('simple', $1::text)
       UNION ALL

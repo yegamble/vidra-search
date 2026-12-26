@@ -127,16 +127,29 @@ LIMIT @lim::int;
 -- video_id (representative eligible doc) rides along so the gateway can re-check
 -- the fuzzy-matched title against the authoritative video row (H1), exactly as
 -- the exact-prefix stream does.
+--
+-- `%` recalls trigram candidates via the title's GIN index (threshold
+-- pg_trgm.similarity_threshold=0.3); the explicit >= 0.35 then refines to the
+-- algorithms-report cutoff on that small candidate set (was a full seq scan). A
+-- title with too few or too many trigrams cannot reach 0.35, and that index knows
+-- how many each has (0028); SearchSimple explains why only short queries ask. 0.349
+-- leaves room for rounding.
 SELECT DISTINCT ON (lower(d.title)) d.title,
        similarity(lower(d.title), @q::text)::real AS sim,
        d.views, d.video_id
-FROM search.documents d
+FROM (
+  SELECT m.* FROM search.documents m
+  WHERE cardinality(show_trgm(@q::text)) <= 12
+    AND lower(m.title) % @q::text
+    AND ARRAY[cardinality(show_trgm(lower(m.title)))] &&
+        (array_positions(array_fill(1, ARRAY[ceil(cardinality(show_trgm(@q::text)) / 0.349)::int]), 1))[floor(cardinality(show_trgm(@q::text)) * 0.349)::int:]
+  UNION ALL
+  SELECT m.* FROM search.documents m
+  WHERE cardinality(show_trgm(@q::text)) > 12
+    AND lower(m.title) % @q::text
+) d
 WHERE d.eligible
   AND (NOT @hide_sensitive::bool OR NOT d.is_sensitive)
-  -- `%` recalls trigram candidates via the lower(title) GIN index (threshold
-  -- pg_trgm.similarity_threshold=0.3); the explicit >= 0.35 then refines to the
-  -- algorithms-report cutoff on that small candidate set (was a full seq scan).
-  AND lower(d.title) % @q::text
   AND similarity(lower(d.title), @q::text) >= 0.35
 ORDER BY lower(d.title), sim DESC
 LIMIT @lim::int;
