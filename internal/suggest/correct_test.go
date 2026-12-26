@@ -24,6 +24,7 @@ func TestClosest(t *testing.T) {
 		{"photografy", []string{"photographer", "photography"}, "photography"},
 		{"restoratoin", []string{"restorations", "restoration"}, "restoration"}, // a swap is one edit
 		{"huose", []string{"hose", "house"}, "hose"},
+		{"huose", []string{"horse", "house"}, "house"}, // five letters, so only as one edit
 		{"lanch", []string{"lynx", "launch"}, "launch"},
 		{"lanch", []string{"lunge"}, ""}, // five letters: one edit only
 		{"kitchn", []string{"chicken"}, ""},
